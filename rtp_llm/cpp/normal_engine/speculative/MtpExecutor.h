@@ -36,7 +36,9 @@ struct MtpMetricsCollector {
     // up exactly to sp_engine_collector.total_accepted_token_num.
     std::map<int32_t, int64_t> accepted_token_num_by_priority;
 
-    bool not_skip = false;
+    int64_t step_start_time_us = 0;
+    bool    not_skip           = false;
+    bool    report_sp_on_main  = false;
 };
 
 class MtpExecutor: public Executor {
@@ -195,7 +197,8 @@ protected:
                                       std::shared_ptr<torch::Event>                rejection_event,
                                       std::shared_ptr<torch::Event>                draft_event,
                                       std::shared_ptr<RecordedBatch>               recorded_batch,
-                                      MtpTargetLogprobs                            target_logprobs);
+                                      MtpTargetLogprobs                            target_logprobs,
+                                      MtpMetricsCollector&                         metrics_collector);
 
     torch::Tensor gatherPreviousTargetTokens(const StreamGroups& stream_groups,
                                              int64_t             batch_size,
@@ -256,7 +259,8 @@ protected:
                                      MergedOutput                                 draft_prefill_output,
                                      std::shared_ptr<torch::Event>                rejection_event,
                                      std::shared_ptr<torch::Event>                draft_event,
-                                     MtpTargetLogprobs                            target_logprobs);
+                                     MtpTargetLogprobs                            target_logprobs,
+                                     int64_t                                      step_start_time_us);
 
     // Synchronous dispatch also publishes the same per-stream device state as
     // the async path, using the host seqLength after specUpdate as truth.

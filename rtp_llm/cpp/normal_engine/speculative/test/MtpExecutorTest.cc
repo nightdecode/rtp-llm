@@ -25,6 +25,7 @@
 #include "torch/all.h"
 #include "gtest/gtest.h"
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
+#include "kmonitor/client/core/MetricsCollector.h"
 
 extern char** environ;
 
@@ -2409,6 +2410,52 @@ TEST_F(MtpExecutorTest, testTargetOnlyPrefillCollectsContextTokenAndTpsMetrics) 
     EXPECT_TRUE(metrics_collector.tps_collector.hasContextTPS());
     EXPECT_TRUE(metrics_collector.tps_collector.hasContextTPSWithCache());
     EXPECT_DOUBLE_EQ(metrics_collector.tps_collector.totalTPS(), 4.0);
+}
+
+TEST_F(MtpExecutorTest, RealPrefillWithDpFakeDecodeReportsOneStepAndNoTpot) {
+    MtpExecutorTestConfig config;
+    config.role_type                        = RoleType::PDFUSION;
+    config.gen_num_per_cycle                = 1;
+    auto  components                        = createMtpExecutorComponents(config);
+    auto& executor                          = *components.executor;
+    executor.parallelism_config_.dp_size    = 2;
+    executor.parallelism_config_.world_size = 2;
+
+    components.resource_context.cache_manager = executor.cache_manager_;
+    auto monitor                              = std::make_shared<kmonitor::KMonitor>("fusion_step_test");
+    monitor->SetServiceName("");
+    executor.metrics_reporter_ = std::make_shared<kmonitor::MetricsReporter>(monitor, "", kmonitor::MetricsTags());
+
+    auto prefill = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1}, /*max_new_tokens=*/0);
+    auto            fake_decode = MtpExecutor::createMinFakeDecodeStream(config.gen_num_per_cycle,
+                                                              components.model_config,
+                                                              components.runtime_config,
+                                                              components.resource_context,
+                                                              components.model_config.vocab_size);
+    GptModelOutputs target_output;
+    target_output.all_hidden_states = torch::zeros({2, 2}, torch::kCUDA);
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_target_model->setOutputs({target_output, target_output});
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_draft_model->setOutputs({GptModelOutputs{}, GptModelOutputs{}});
+    executor.setTargetModel(std::move(components.fake_target_model));
+    executor.setDraftModel(std::move(components.fake_draft_model));
+    ASSERT_TRUE(executor.process({prefill, fake_decode}).ok());
+
+    kmonitor::MetricsCollector snapshot;
+    monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
+    int step_samples = 0;
+    for (const auto* record : snapshot.GetRecords().getRecords()) {
+        for (const auto* value : record->Values()) {
+            EXPECT_NE(value->Name(), "rtp_llm_sp_estimate_tpot_us");
+            if (value->Name() == "rtp_llm_sp_step_latency_us") {
+                // KMonitor gauges encode avg_sum_max_min_count.
+                step_samples += std::stoi(value->Value().substr(value->Value().rfind('_') + 1));
+            }
+        }
+    }
+    EXPECT_EQ(step_samples, 1);
 }
 
 TEST_F(MtpExecutorTest, testDpFakeDecodePreservesDecodeWorkContract) {

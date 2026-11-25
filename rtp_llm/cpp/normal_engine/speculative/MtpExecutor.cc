@@ -1221,6 +1221,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
+    if (!alignment_only && !model_input.is_fake_stream && !warm_up_) {
+        metrics_collector.report_sp_on_main = true;
+    }
+
     // eplb
     if (expert_balancer_) {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(eplb_step_forward)");
@@ -2084,7 +2088,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                 std::move(rejection_event),
                                                 std::move(draft_event),
                                                 std::move(batch_record),
-                                                std::move(target_logprobs));
+                                                std::move(target_logprobs),
+                                                metrics_collector);
     if (dispatch_result.ok() && engram_anchor_windows.defined()) {
         auto next_history = MtpBatchStreamProcessor::advanceEngramTokenWindows(
             engram_anchor_windows, speculative_sampler_output.accept_tokens, speculative_sampler_output.accept_len);
@@ -2919,7 +2924,8 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
                                                std::shared_ptr<torch::Event>  rejection_event,
                                                std::shared_ptr<torch::Event>  draft_event,
                                                std::shared_ptr<RecordedBatch> recorded_batch,
-                                               MtpTargetLogprobs              target_logprobs) {
+                                               MtpTargetLogprobs              target_logprobs,
+                                               MtpMetricsCollector&           metrics_collector) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output)");
     absl::Status result;
     if (useStreamAsync()) {
@@ -2937,7 +2943,12 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
             {std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)},
             std::move(rejection_event),
             std::move(draft_event),
-            std::move(target_logprobs));
+            std::move(target_logprobs),
+            metrics_collector.step_start_time_us);
+        if (result.ok()) {
+            // A dispatched worker reports the whole step, including any prefill that ran before decode.
+            metrics_collector.report_sp_on_main = false;
+        }
     } else {
         MergedOutput draft_prefill_output{
             std::move(draft_prefill_model_output), std::move(draft_prefill_sampler_output), std::move(recorded_batch)};
@@ -3102,6 +3113,7 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
         schedule_time_us = process_start_time_us;
     }
     MtpMetricsCollector metrics_collector;
+    metrics_collector.report_sp_on_main = !useStreamAsync() || role_type_ == RoleType::PREFILL;
     auto tps_active_guard      = tps_reporter_.makeActiveGuard(isKmonMetricReportingEnabled() && metrics_reporter_
                                                           && isTpRank0() && !warm_up_ && !streams.empty());
     auto wall_tps_active_guard = wall_tps_reporter_.makeActiveGuard(isKmonMetricReportingEnabled() && metrics_reporter_
@@ -3116,7 +3128,7 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
     prepareStreams(streams, prefill_streams, decode_streams);
 
     // step forward
-    int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    metrics_collector.step_start_time_us = autil::TimeUtility::monotonicTimeUs();
 
     if (role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION) {
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
@@ -3126,16 +3138,21 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
         THROW_IF_STATUS_ERROR(decodeStep(decode_streams, metrics_collector));
     }
 
-    metrics_collector.sp_engine_collector.step_latency_us =
-        autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-
     // report metrics
     if (isKmonMetricReportingEnabled() && isTpRank0() && !warm_up_ && metrics_collector.not_skip
         && (metrics_reporter_ || metrics_collector.frontend_decode_step)) {
         // decode metrics
-        auto& tps_collector       = metrics_collector.tps_collector;
-        auto& sp_engine_collector = metrics_collector.sp_engine_collector;
-        auto  decode_time         = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;
+        auto&      tps_collector       = metrics_collector.tps_collector;
+        auto&      sp_engine_collector = metrics_collector.sp_engine_collector;
+        const auto decode_time         = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;
+        if (metrics_collector.report_sp_on_main) {
+            sp_engine_collector.step_latency_us =
+                autil::TimeUtility::monotonicTimeUs() - metrics_collector.step_start_time_us;
+            if (metrics_reporter_) {
+                metrics_reporter_->report<RtpLLMSpeculativeEngineMetrics, RtpLLMSpeculativeEngineMetricsCollector>(
+                    nullptr, &sp_engine_collector);
+            }
+        }
         if (metrics_collector.frontend_decode_step) {
             FrontendMetricUpdate update;
             update.generate_tokens = sp_engine_collector.total_accepted_token_num;
@@ -3172,8 +3189,6 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
                 nullptr, &metrics_collector.executor_collector);
             tps_reporter_.report(&metrics_collector.tps_collector);
             wall_tps_reporter_.report(&metrics_collector.tps_collector);
-            metrics_reporter_->report<RtpLLMSpeculativeEngineMetrics, RtpLLMSpeculativeEngineMetricsCollector>(
-                nullptr, &metrics_collector.sp_engine_collector);
         }
     }
 
@@ -3621,7 +3636,8 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                                               MergedOutput                                 draft_prefill_output,
                                               std::shared_ptr<torch::Event>                rejection_event,
                                               std::shared_ptr<torch::Event>                draft_event,
-                                              MtpTargetLogprobs                            target_logprobs) {
+                                              MtpTargetLogprobs                            target_logprobs,
+                                              int64_t                                      step_start_time_us) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output_async)");
 
     const auto& accept_len_gpu_all     = spec_decode_output.accept_len;
@@ -3821,6 +3837,9 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     }
 
     spec_bookkeeping_runner_.launch([processor,
+                                     reporter = metrics_reporter_,
+                                     step_start_time_us,
+                                     propose_step       = propose_step_,
                                      stream_groups_copy = std::move(stream_groups_copy),
                                      spec_decode_copy   = std::move(spec_decode_copy),
                                      draft_prefill_copy = std::move(draft_prefill_copy),
@@ -3849,6 +3868,18 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs));
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[stream-async] dispatchDecode (worker) failed: %s", status.ToString().c_str());
+            return;
+        }
+        if (reporter) {
+            RtpLLMSpeculativeEngineMetricsCollector sp;
+            sp.step_latency_us = autil::TimeUtility::monotonicTimeUs() - step_start_time_us;
+            dec_guard.reset();
+            // dispatchDecode has already synchronized this round's host accept lengths.
+            sp.total_accepted_token_num = spec_decode_copy.accept_len_cpu.sum().item<int64_t>();
+            sp.total_stream_num         = stream_groups_copy.size();
+            sp.spec_steps               = propose_step;
+            sp.total_propose_token_num  = sp.total_stream_num * sp.spec_steps;
+            reporter->report<RtpLLMSpeculativeEngineMetrics, RtpLLMSpeculativeEngineMetricsCollector>(nullptr, &sp);
         }
     });
 
