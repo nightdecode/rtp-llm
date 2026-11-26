@@ -770,19 +770,6 @@ torch::Tensor interleaveTokenPairs(const torch::Tensor& first, const torch::Tens
     return torch::stack({first, second}, /*dim=*/1).reshape({-1});
 }
 
-void copyScoreSamplerTokenIds(torch::Tensor&       token_ids,
-                              const torch::Tensor& complete_token_ids,
-                              int64_t              batch_idx,
-                              int64_t              score_len,
-                              int64_t              seq_len) {
-    if (score_len <= 0 || seq_len <= 0) {
-        return;
-    }
-    auto dst = token_ids.narrow(0, batch_idx, score_len).narrow(1, 0, seq_len);
-    auto src = complete_token_ids.narrow(0, 0, 1).narrow(1, 0, seq_len).expand({score_len, seq_len});
-    dst.copy_(src);
-}
-
 const char* missingMtpStateReason(const GenerateStream::MtpAsyncDeviceState& state) {
     if (!state.accept_tokens_gpu.defined()) {
         return "accept_tokens_gpu_missing";
@@ -1161,27 +1148,12 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     }
 }
 
-// Penalty and no-repeat processors are the only readers of verify-row token
-// history. The sampler writes its result into the last column, which is also
-// the only column rejection sampling and the accept-length cap read.
-static bool specSamplerNeedsTokenHistory(const SamplerInputs& inputs, size_t rows) {
-    const auto* repetition = inputs.repetition_penalty.data_ptr<float>();
-    const auto* presence   = inputs.presence_penalty.data_ptr<float>();
-    const auto* frequency  = inputs.frequency_penalty.data_ptr<float>();
-    const auto* ngram      = inputs.no_repeat_ngram_size.data_ptr<int32_t>();
-    for (size_t i = 0; i < rows; ++i) {
-        if (repetition[i] != 1.0f || presence[i] != 0.0f || frequency[i] != 0.0f || ngram[i] > 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 absl::StatusOr<SamplerInputs>
 MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                 const GptModelOutputs&                      model_output,
                                                 const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
-                                                const torch::Tensor&                        draft_token_ids) const {
+                                                const torch::Tensor&                        draft_token_ids,
+                                                const std::shared_ptr<torch::Event>&        draft_tokens_ready) const {
     RTP_LLM_PROFILE_SCOPE("mtp_batch_stream_processor.gather_spec_sampler_input");
     RTP_LLM_CHECK(!stream_groups.empty());
     auto               all_streams      = stream_groups.allStreams();
@@ -1195,31 +1167,43 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     size_t total_batch_size = stream_groups.size() * score_len;
 
     SamplerInputs sampler_inputs =
-        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, propose_step_);
+        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, propose_step_, false);
     fillSamplerCommonInputs(sampler_inputs, all_streams, true, propose_step_);
-    // Without history readers, skip filling and uploading every row's full
-    // history (48 rows x ~48k tokens = 9.2 MB per DSpARK step at 64 requests).
-    const bool needs_history = specSamplerNeedsTokenHistory(sampler_inputs, total_batch_size);
-
-    if (needs_history) {
-        int64_t batch_idx = 0;
-        for (auto& stream : all_streams) {
-            auto complete_token_ids = stream->completeTokenIds();
-            auto seq_len            = static_cast<int64_t>(stream->seqLength());
-
-            copyScoreSamplerTokenIds(
-                sampler_inputs.token_ids, complete_token_ids, batch_idx, static_cast<int64_t>(score_len), seq_len);
-            RTP_LLM_CHECK_WITH_INFO(
-                seq_len + static_cast<int64_t>(propose_step_) <= static_cast<int64_t>(sampler_inputs.step + 1),
-                "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
-                seq_len,
-                propose_step_,
-                sampler_inputs.step);
-            batch_idx += static_cast<int64_t>(score_len);
-            RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
-                              stream->streamLogTag().c_str(),
-                              tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
+    const auto history_width = static_cast<int64_t>(sampler_inputs.step + 1);
+    const auto batch_size    = static_cast<int64_t>(stream_groups.size());
+    const auto gamma         = static_cast<int64_t>(propose_step_);
+    const auto rows          = static_cast<int64_t>(score_len);
+    // Only the sampled last column survives rejection when no row reads history.
+#if USING_CUDA
+    const bool need_history = std::any_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+        const auto& config = *stream->generateConfig();
+        return config.repetition_penalty != 1.0f || config.presence_penalty != 0.0f || config.frequency_penalty != 0.0f
+               || config.no_repeat_ngram_size.value_or(0) != 0 || stream->currentNumBeams() != 1
+               || stream->nextNumBeams() != 1;
+    });
+#else
+    const bool need_history = true;
+#endif
+    torch::Tensor history_host;
+    if (need_history) {
+        // One immutable pinned snapshot per round; do not overwrite it while DMA is in flight.
+        history_host = torch::empty({static_cast<int64_t>(all_streams.size()), history_width},
+                                    torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    }
+    // Verify row j consumes L + j tokens. Row zero gives the committed prefix length L.
+    const auto* sequence_lengths = sampler_inputs.sequence_lengths.data_ptr<int32_t>();
+    int64_t     row              = 0;
+    for (const auto& stream : all_streams) {
+        const auto seq_len = static_cast<int64_t>(sequence_lengths[row * rows]);
+        RTP_LLM_CHECK_WITH_INFO(seq_len + static_cast<int64_t>(propose_step_) <= history_width,
+                                "MTP verify sampler history exceeds width: seq_len=%ld gamma=%zu width=%ld",
+                                seq_len,
+                                propose_step_,
+                                history_width);
+        if (need_history) {
+            history_host[row].narrow(0, 0, seq_len).copy_(stream->completeTokenIds()[0].narrow(0, 0, seq_len));
         }
+        ++row;
     }
 
     RTP_LLM_CHECK_WITH_INFO(model_output.logits.dim() == 2
@@ -1238,63 +1222,62 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         }
     }
 
-    const auto batch_size = static_cast<int64_t>(stream_groups.size());
-    const auto gamma      = static_cast<int64_t>(propose_step_);
-    const auto rows       = static_cast<int64_t>(score_len);
     RTP_LLM_CHECK_WITH_INFO(draft_token_ids.defined() && draft_token_ids.scalar_type() == torch::kInt32
                                 && draft_token_ids.dim() == 2 && draft_token_ids.size(0) == batch_size
                                 && draft_token_ids.size(1) == gamma,
                             "MTP verify draft tokens must be int32 [B,gamma]");
 
-    if (!needs_history) {
-        // One output column; step + 1 keeps matching the token buffer width.
+    const auto options = draft_token_ids.options().device(torch::kCUDA);
+    if (!need_history) {
         sampler_inputs.step      = 0;
-        sampler_inputs.token_ids = torch::zeros({static_cast<int64_t>(total_batch_size), 1},
-                                                torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        sampler_inputs.token_ids = torch::empty({batch_size * rows, 1}, options);
     } else {
-        // The sampler already needs token history on device. Fill every proposal
-        // slot once for all score rows, then let each row's sequence length expose
-        // exactly proposals [0, score_position).
-        auto token_ids_gpu = sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
-        auto histories     = token_ids_gpu.view({batch_size, rows, static_cast<int64_t>(sampler_inputs.step + 1)});
-        auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
-                             .contiguous()
-                             .view({batch_size, 1, gamma})
-                             .expand({batch_size, rows, gamma});
-        torch::Tensor proposal_columns;
-#if defined(USE_PPU) && USE_PPU
-        proposal_index_host_holder_.release();
-        auto base_lengths_host = sampler_inputs.sequence_lengths.view({batch_size, rows})
-                                     .select(1, 0)
-                                     .to(torch::kLong)
-                                     .contiguous();
-        auto proposal_columns_host =
-            torch::empty({batch_size, 1, gamma},
-                         torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU).pinned_memory(true));
-        const auto* base_lengths_ptr     = base_lengths_host.data_ptr<int64_t>();
-        auto*       proposal_columns_ptr = proposal_columns_host.data_ptr<int64_t>();
-        for (int64_t b = 0; b < batch_size; ++b) {
-            for (int64_t j = 0; j < gamma; ++j) {
-                proposal_columns_ptr[b * gamma + j] = base_lengths_ptr[b] + j;
+        const auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows}).select(1, 0);
+#if USING_CUDA
+        auto main_stream = cuda_graph::graphGetCurrentStream();
+        auto stream      = main_stream;
+        if (draft_tokens_ready) {
+            if (!sampler_copy_stream_ || sampler_copy_stream_->device_index() != main_stream.device_index()
+                || *sampler_copy_stream_ == main_stream) {
+                do {
+                    sampler_copy_stream_ = cuda_graph::graphGetStreamFromPool(false);
+                } while (*sampler_copy_stream_ == main_stream);
+            }
+            stream = cuda_graph::toGraphStream(*sampler_copy_stream_);
+        }
+        {
+            cuda_graph::GraphStreamGuard guard(stream);
+            auto                         history = history_host.to(options, /*non_blocking=*/true);
+            auto lengths = base_lengths.to(history.device(), torch::kLong, /*non_blocking=*/true);
+            // Only expansion reads draft tokens. The prefix DMA can start independently of proposal.
+            if (draft_tokens_ready) {
+                draft_tokens_ready->block(stream);
+                if (draft_token_ids.is_cuda()) {
+                    draft_token_ids.record_stream(stream);
+                }
+            }
+            auto draft  = draft_token_ids.to(options, /*non_blocking=*/true).contiguous();
+            auto matrix = torch::empty({batch_size, rows, history_width}, options);
+            invokeMtpSpecSamplerTokenMatrix(history, draft, lengths, matrix, gamma, stream.stream());
+            sampler_inputs.token_ids = matrix.view({batch_size * rows, history_width});
+            if (draft_tokens_ready) {
+                auto history_ready = cuda_graph::makeGraphEvent();
+                history_ready.record(stream);
+                history_ready.block(main_stream);
+                matrix.record_stream(main_stream);
             }
         }
-        proposal_index_host_holder_.hold_host(proposal_columns_host);
-        proposal_columns = proposal_columns_host
-                               .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
-                               .view({batch_size, 1, gamma})
-                               .expand({batch_size, rows, gamma});
 #else
-        auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
-                                .select(1, 0)
-                                .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
-                                .view({batch_size, 1, 1});
-        auto proposal_offsets =
-            torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
-                .view({1, 1, gamma});
-        proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
+        auto history = history_host.to(options, /*non_blocking=*/true);
+        auto matrix  = torch::empty({batch_size, rows, history_width}, options);
+        matrix.copy_(history.unsqueeze(1).expand_as(matrix));
+        auto proposals = draft_token_ids.to(options).view({batch_size, 1, gamma}).expand({batch_size, rows, gamma});
+        auto offsets   = torch::arange(gamma, options.dtype(torch::kLong));
+        auto columns =
+            base_lengths.to(history.device(), torch::kLong, /*non_blocking=*/true).view({batch_size, 1, 1}) + offsets;
+        matrix.scatter_(2, columns.expand_as(proposals), proposals);
+        sampler_inputs.token_ids = matrix.view({batch_size * rows, history_width});
 #endif
-        histories.scatter_(2, proposal_columns, proposals);
-        sampler_inputs.token_ids = std::move(token_ids_gpu);
     }
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must

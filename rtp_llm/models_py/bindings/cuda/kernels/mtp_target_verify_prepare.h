@@ -81,4 +81,10 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   int64_t              top_k,
                                   cudaStream_t         stream);
 
+void invokeMtpSpecSamplerTokenMatrix(const torch::Tensor& history,
+                                     const torch::Tensor& draft,
+                                     const torch::Tensor& base_lengths,
+                                     torch::Tensor&       output,
+                                     int64_t              gamma,
+                                     cudaStream_t         stream);
 }  // namespace rtp_llm

@@ -1599,8 +1599,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         return target_execution_status;
     }
 
-    mtp::DSparkRoundState dspark_round_state;
-    size_t                batch_size = 0;
+    mtp::DSparkRoundState         dspark_round_state;
+    size_t                        batch_size = 0;
+    std::shared_ptr<torch::Event> dspark_draft_tokens_ready_event;
 
     if (is_block_draft_) {
         // Proposal and target verification are two model phases with different
@@ -1633,6 +1634,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         releaseAllModelBuffers();
         launchTargetVerifyPrepareAsync(proposal_input, batch_size);
         runDSparkProposal(proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
+        if (isTpRank0() && !proposal_input.is_fake_stream && draft_sampler_output.token_ids.defined()
+            && draft_sampler_output.token_ids.is_cuda()) {
+            dspark_draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+            dspark_draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
+        }
 
         {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_dspark_target_and_tp_sync)");
@@ -1902,7 +1908,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
                 // target model sample
                 auto sampler_input_status = batch_stream_processor_->gatherSpecSamplerInput(
-                    stream_groups, model_output, *spec_logits_result, draft_sampler_output.token_ids);
+                    stream_groups,
+                    model_output,
+                    *spec_logits_result,
+                    draft_sampler_output.token_ids,
+                    is_block_draft_ ? dspark_draft_tokens_ready_event : nullptr);
                 if (!sampler_input_status.ok()) {
                     return sampler_input_status.status();
                 }
