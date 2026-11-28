@@ -280,8 +280,8 @@ class DecodeFusionsTest(unittest.TestCase):
                     quantization="v2_row",
                 )
             # Include unqualified M values to exercise the normal fallback,
-            # plus DSpARK verify widths M=36/48 for wo_a and wo_b tiles.
-            for m in (1, 8, 16, 17, 24, 32, 33, 36, 48):
+            # plus DSpARK verify/draft widths M=36/40/48 for wq_b, wo_a, wo_b.
+            for m in (1, 8, 16, 17, 24, 32, 33, 36, 40, 48):
                 shape = (m, k) if groups == 1 else (m, groups, k)
                 x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
 

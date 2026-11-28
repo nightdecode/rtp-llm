@@ -4,11 +4,12 @@ from functools import lru_cache
 
 # (groups, N, K) -> M -> (block M, block N, warp M, warp N, stages).
 # Keep unmeasured shapes on the library's normal dispatch path.
-# M = 36/48 are DSpARK verify blocks (6 rows for each of 6/8 requests); one
-# M890P card (cold-ring CUDA Graph), library default -> tile:
-# wq_b 32.7/34.2 -> 26.0/26.3 us;
-# wo_a (M = 36/48) 25.9/26.7 -> 24.9/25.8 us with (64, 256, 32, 64, 4);
-# wo_b (M = 36/48) 34.9/34.6 -> 29.5/29.2 us with (32, 128, 32, 32, 6)
+# M = 36/48 are DSpARK verify blocks (6 rows for each of 6/8 requests), M = 40
+# is DSpARK draft proposal (5 rows for 8 requests), and M = 56 covers 7x8/8x7
+# verify blocks. One M890P card (cold-ring CUDA Graph), library default -> tile:
+# wq_b (M = 36/40/48/56) 32.6/32.9/33.1/33.9 -> 26.9/27.2/27.5/28.3 us;
+# wo_a (M = 36/40/48)    26.7/27.1/27.0      -> 25.8/26.1/26.2 us with (64, 256, 32, 64, 4);
+# wo_b (M = 36/40/48/56) 34.0/34.2/33.9/34.0 -> 29.3/29.3/29.0/28.9 us with (32, 128, 32, 32, 6)
 # (123.9 KB smem fits 2 CTAs/SM inside 256 KB TSM -> 64 CTAs in 1 wave).
 _TILES = {
     (1, 32768, 1024): {
@@ -17,7 +18,9 @@ _TILES = {
         24: (32, 64, 16, 32, 4),
         32: (32, 64, 16, 32, 4),
         36: (64, 64, 32, 32, 3),
+        40: (64, 64, 32, 32, 3),
         48: (64, 64, 32, 32, 3),
+        56: (64, 64, 32, 32, 3),
     },
     (8, 1024, 4096): {
         8: (16, 128, 16, 32, 4),
@@ -25,6 +28,7 @@ _TILES = {
         24: (32, 64, 16, 32, 4),
         32: (32, 64, 16, 32, 4),
         36: (64, 256, 32, 64, 4),
+        40: (64, 256, 32, 64, 4),
         48: (64, 256, 32, 64, 4),
     },
     (1, 4096, 8192): {
@@ -33,7 +37,9 @@ _TILES = {
         24: (16, 64, 16, 16, 4),
         32: (16, 64, 16, 16, 4),
         36: (32, 128, 32, 32, 6),
+        40: (32, 128, 32, 32, 6),
         48: (32, 128, 32, 32, 6),
+        56: (32, 128, 32, 32, 6),
     },
 }
 
