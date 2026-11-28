@@ -92,6 +92,11 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
         if self._layout not in ("nopad", "masked"):
             raise ValueError("DSV4_PPU_PREFILL_EP_LAYOUT must be nopad or masked")
         if self._layout == "masked":
+            if os.environ.get("DSV4_PPU_DEEPGEMM_PACKAGE", "").strip() == "deep_gemm_exact4":
+                raise RuntimeError(
+                    "masked Prefill EP imports deep_gemm_route_a, which conflicts "
+                    "with DSV4_PPU_DEEPGEMM_PACKAGE=deep_gemm_exact4; use layout=nopad"
+                )
             from deep_gemm_route_a import _C as route_a
 
             if not all(
@@ -276,10 +281,11 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
             # [E, N, K] E4M3 decode target, shared across layers (eager prefill
             # runs MoE layers serially on one stream) and refreshed per call.
             shape = (int(rhs[0].shape[0]), int(out.shape[1]), int(lhs[0].shape[1]))
-            ws = _DEQUANT_WORKSPACES.get(shape)
+            key = (out.device, *shape)
+            ws = _DEQUANT_WORKSPACES.get(key)
             if ws is None:
                 ws = torch.empty(shape, dtype=torch.float8_e4m3fn, device=out.device)
-                _DEQUANT_WORKSPACES[shape] = ws
+                _DEQUANT_WORKSPACES[key] = ws
             kwargs["fp8_workspace"] = ws
         deep_gemm.m_grouped_gemm_fp8_nvfp4_bf16_nt_nopad(
             lhs, rhs, out, expert_ids, counts, **kwargs

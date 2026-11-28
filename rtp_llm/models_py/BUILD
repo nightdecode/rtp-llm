@@ -120,7 +120,8 @@ _DSV4_PPU_MODULES = [
 _DSV4_PPU_KERNELS = [
     "kernels/ppu/attention/**/*.py", "kernels/ppu/moe/**/*.py",
     "kernels/ppu/hc/**/*.py", "kernels/ppu/mtp/**/*.py",
-    "kernels/ppu/jit/**/*.py", "kernels/ppu/runtime.py",
+    "kernels/ppu/jit/**/*.py", "kernels/ppu/speculative/**/*.py",
+    "kernels/ppu/runtime.py",
 ]
 
 cc_library(
