@@ -32,7 +32,7 @@ class PpuHCUnit(TileLangHCUnit):
         )
         self._prefill_post = (
             not allow_graph
-            and tp_size == 4
+            and tp_size in (1, 4)
             and options.get("DSV4_PPU_PREFILL_HC_POST", "1") == "1"
         )
         self._decode_mhc_splitcta = (
@@ -163,7 +163,8 @@ class PpuHCUnit(TileLangHCUnit):
                 self._prefill_quant
                 and self._fuse_norm
                 and self._backend == "deepgemm_deterministic"
-                and tp_size == self.tp_size == 4
+                and tp_size == self.tp_size
+                and tp_size in (1, 4)
                 and tp_rank == self.tp_rank
                 and 0 <= tp_rank < tp_size
                 and x.ndim == 3

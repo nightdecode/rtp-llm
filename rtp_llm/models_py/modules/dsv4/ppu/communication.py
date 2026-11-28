@@ -25,11 +25,21 @@ def maybe_warmup_ppu_tp_communication(parallelism_config, *, options=None) -> bo
     options = os.environ if options is None else options
     if options.get("DSV4_PPU_TP_COMM_WARMUP", "0") != "1":
         return False
+    cp_size = parallelism_config.prefill_cp_config.prefill_cp_size
+    is_tp4_prefill = (
+        parallelism_config.tp_size == 4
+        and parallelism_config.world_size == 4
+        and cp_size == 1
+    )
+    is_cp8_prefill = (
+        options.get("DSV4_PPU_ENABLE_PREFILL_CP", "0") == "1"
+        and parallelism_config.tp_size == 8
+        and parallelism_config.world_size == 8
+        and cp_size == 8
+    )
     if (
         parallelism_config.role_type not in (RoleType.PREFILL, RoleType.PDFUSION)
-        or parallelism_config.tp_size != 4
-        or parallelism_config.world_size != 4
-        or parallelism_config.prefill_cp_config.prefill_cp_size != 1
+        or not (is_tp4_prefill or is_cp8_prefill)
         or get_device_type() != DeviceType.Ppu
     ):
         return False

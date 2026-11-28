@@ -134,6 +134,93 @@ class PpuFP4IndexerRequestSlicesTest(unittest.TestCase):
         self.assertEqual([shape for shape, _, _ in topk_calls], [(2, 4), (3, 5)])
         indexer._clear_nested_pool.assert_called_once()
 
+    def test_cp_unsharded_forward_and_pending_nested_use_rank_local_positions(self):
+        indexer = PpuFP4Indexer.__new__(PpuFP4Indexer)
+        torch.nn.Module.__init__(indexer)
+        indexer._cp_ctx = SimpleNamespace(cp_size=8, kv_cache_sharded=False)
+        indexer._kv_pool_view = torch.empty((1, 1, 68), dtype=torch.uint8)
+        indexer._kv_block_table = torch.ones((1, 1), dtype=torch.int32)
+        indexer._kv_eb = 1
+        indexer.n_heads = 2
+        indexer.index_topk = 2
+        indexer.weight_scale = 1.0
+        indexer.weights_proj = torch.empty((2, 3))
+        indexer.freqs_cis = torch.zeros((64, 1), dtype=torch.complex64)
+        indexer._prefill_score_chunk_rows = 0
+        indexer._propagate_pool_to_nested = Mock()
+        indexer._clear_nested_pool = Mock()
+        indexer._compute_indexer_q = Mock(
+            return_value=torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+        )
+        indexer.compressor = Mock()
+        indexer.compressor._profile_label = ""
+        indexer._score = Mock(return_value=torch.zeros((4, 8), dtype=torch.bfloat16))
+
+        rank_local_pos = torch.tensor([0, 1, 30, 31], dtype=torch.int32)
+        full_cp_pos = torch.arange(32, dtype=torch.int64)
+        meta = SimpleNamespace(
+            M=4,
+            T=8,
+            sp_int=0,
+            freqs_cis_slice=torch.zeros((4, 1), dtype=torch.complex64),
+            positions_d=rank_local_pos,
+            compressor_meta=SimpleNamespace(positions=full_cp_pos),
+            block_table_i32=torch.ones((1, 1), dtype=torch.int32),
+            cu_kv_seqlens=torch.tensor([0, 8], dtype=torch.int32),
+            ks=torch.zeros(4, dtype=torch.int32),
+            ke=torch.tensor([1, 1, 8, 8], dtype=torch.int32),
+            request_score_slices=((0, 4, 0, 8),),
+        )
+        x = torch.zeros((4, 3), dtype=torch.bfloat16)
+        qr = torch.zeros((4, 3), dtype=torch.bfloat16)
+        events = []
+
+        def fake_quantize_q(q, weights, weight_scale, freqs, positions):
+            self.assertTrue(torch.equal(positions, rank_local_pos))
+            events.append("quantize_q")
+            return (
+                torch.zeros((4, 2, 64), dtype=torch.int8),
+                torch.ones((4, 2, 1), dtype=torch.int32),
+                torch.zeros((4, 2), dtype=torch.float32),
+            )
+
+        def fake_gather(*args, **kwargs):
+            events.append("gather_k")
+            return (
+                torch.zeros((8, 64), dtype=torch.int8),
+                torch.ones((8, 1), dtype=torch.int32),
+            )
+
+        with patch(
+            "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.F.linear",
+            return_value=torch.zeros((4, 2), dtype=torch.bfloat16),
+        ), patch(
+            "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.quantize_q",
+            side_effect=fake_quantize_q,
+        ), patch(
+            "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.gather_k",
+            side_effect=fake_gather,
+        ), patch(
+            "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.topk_bf16",
+            side_effect=lambda logits, s, e, out: out.fill_(0),
+        ):
+            pending = object()
+            out = indexer.forward_with_pending_nested(
+                x,
+                qr,
+                meta,
+                pending,
+                before_gather_k=lambda: events.append("before_gather_k"),
+            )
+
+        self.assertEqual(out.shape, (4, 2))
+        indexer.compressor.finish_prefill.assert_called_once_with(pending)
+        self.assertEqual(events, ["quantize_q", "before_gather_k", "gather_k"])
+
+        indexer._cp_ctx = SimpleNamespace(cp_size=8, kv_cache_sharded=True)
+        with self.assertRaisesRegex(ValueError, "CP-sharded"):
+            indexer.forward(x, qr, meta, workspace=object())
+
 
 if __name__ == "__main__":
     unittest.main()

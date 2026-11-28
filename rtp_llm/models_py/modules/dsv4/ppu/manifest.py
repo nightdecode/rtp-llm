@@ -76,8 +76,19 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
         )
     if role not in ("PREFILL", "DECODE"):
         raise ValueError(f"PPU DSV4 requires separate Prefill and Decode roles, got {role}")
-    if parallelism.pp_size != 1 or parallelism.prefill_cp_config.is_enabled():
-        raise ValueError("PPU DSV4 requires PP1 with CP disabled")
+    if parallelism.pp_size != 1:
+        raise ValueError("PPU DSV4 requires PP1")
+    cp_cfg = parallelism.prefill_cp_config
+    if cp_cfg.is_enabled():
+        if role != "PREFILL" or os.environ.get("DSV4_PPU_ENABLE_PREFILL_CP") != "1":
+            raise ValueError(
+                "PPU DSV4 requires PP1 with CP disabled "
+                "(set DSV4_PPU_ENABLE_PREFILL_CP=1 for Prefill CP)"
+            )
+        if getattr(cp_cfg, "kv_cache_sharded", False):
+            raise ValueError(
+                "PPU DSV4 Prefill CP currently requires PREFILL_CP_KV_CACHE_SHARDED=0"
+            )
     if parallelism.world_size != parallelism.tp_size * parallelism.dp_size:
         raise ValueError("PPU DSV4 requires world_size=TP*DP")
     if parallelism.ep_size not in (1, parallelism.world_size):

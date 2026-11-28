@@ -78,8 +78,12 @@ class PpuFP4Compressor(CompressorFP8):
     def _launch(self, kv_flat, score_flat, meta, seq_start=None):
         if self._state_pool_3d is None or self._kv_pool_view is None:
             return
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
+        if (
+            self._cp_ctx is not None
+            and self._cp_ctx.cp_size > 1
+            and getattr(self._cp_ctx, "kv_cache_sharded", False)
+        ):
+            raise ValueError("FP4 Indexer CP-sharded KV cache is not qualified")
         n = kv_flat.shape[0]
         if not n:
             return
@@ -182,24 +186,31 @@ class PpuFP4Indexer(IndexerFP8):
         )
         self.weight_scale = self.softmax_scale * self.n_heads**-0.5
 
-    def forward(
+    def _forward_prefill_impl(
         self,
         x,
         qr,
         attention_inputs,
         *,
-        workspace,
-        cp_gather_stream=None,
-        post_gather_stream=None,
+        workspace=None,
+        nested_pending=None,
+        use_pending_nested=False,
+        before_gather_k=None,
     ):
         meta = attention_inputs
-        if self._cp_ctx is not None and self._cp_ctx.cp_size > 1:
-            raise ValueError("FP4 Indexer CP is not qualified")
+        if (
+            self._cp_ctx is not None
+            and self._cp_ctx.cp_size > 1
+            and getattr(self._cp_ctx, "kv_cache_sharded", False)
+        ):
+            raise ValueError("FP4 Indexer CP-sharded KV cache is not qualified")
         if (
             self._kv_pool_view is None
             or self._kv_block_table is None
             or self._kv_eb <= 0
         ):
+            if use_pending_nested:
+                self.compressor.finish_prefill(nested_pending)
             return torch.empty((*x.shape[:-1], 0), device=x.device, dtype=torch.int32)
         self.compressor.freqs_cis = self.freqs_cis
         self._propagate_pool_to_nested()
@@ -210,13 +221,20 @@ class PpuFP4Indexer(IndexerFP8):
                     .reshape(meta.M, self.n_heads, 128)
                     .contiguous()
                 )
-            self.compressor(
-                x, meta.sp_int, meta=meta.compressor_meta, workspace=workspace
-            )
+            if use_pending_nested:
+                with record_function_range("dsv4.ppu.fp4.indexer.nested_compressor"):
+                    self.compressor.finish_prefill(nested_pending)
+            else:
+                self.compressor(
+                    x, meta.sp_int, meta=meta.compressor_meta, workspace=workspace
+                )
             if meta.T == 0:
                 return torch.empty(
                     (*x.shape[:-1], 0), device=x.device, dtype=torch.int32
                 )
+            q_positions = getattr(meta, "positions_d", None)
+            if q_positions is None:
+                q_positions = meta.compressor_meta.positions
             with record_function_range("dsv4.ppu.fp4.indexer.weights_quant_q"):
                 weights = F.linear(x.reshape(meta.M, -1), self.weights_proj)
                 q, qs, weights = quantize_q(
@@ -224,8 +242,11 @@ class PpuFP4Indexer(IndexerFP8):
                     weights,
                     self.weight_scale,
                     torch.view_as_real(self.freqs_cis).flatten(-2),
-                    meta.compressor_meta.positions,
+                    q_positions,
                 )
+            if before_gather_k is not None:
+                with record_function_range("dsv4.ppu.fp4.indexer.before_gather_k"):
+                    before_gather_k()
             with record_function_range("dsv4.ppu.fp4.indexer.gather_k"):
                 k, ks = gather_k(
                     self._kv_pool_view,
@@ -268,6 +289,43 @@ class PpuFP4Indexer(IndexerFP8):
             return out.view(*x.shape[:-1], self.index_topk)
         finally:
             self._clear_nested_pool()
+
+    def forward(
+        self,
+        x,
+        qr,
+        attention_inputs,
+        *,
+        workspace,
+        cp_gather_stream=None,
+        post_gather_stream=None,
+    ):
+        return self._forward_prefill_impl(
+            x,
+            qr,
+            attention_inputs,
+            workspace=workspace,
+            use_pending_nested=False,
+        )
+
+    def forward_with_pending_nested(
+        self,
+        x,
+        qr,
+        attention_inputs,
+        nested_pending,
+        before_gather_k=None,
+        cp_gather_stream=None,
+        post_gather_stream=None,
+    ):
+        return self._forward_prefill_impl(
+            x,
+            qr,
+            attention_inputs,
+            nested_pending=nested_pending,
+            use_pending_nested=True,
+            before_gather_k=before_gather_k,
+        )
 
     def forward_decode_vectorized(
         self,
