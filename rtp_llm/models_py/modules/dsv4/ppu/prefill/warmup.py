@@ -52,7 +52,10 @@ def reserved_page_warmup_groups(v4, parallelism, attention_inputs, cu_seqlens,
             or (capture_context is not None and capture_context.enabled)
             or int(getattr(v4, "_cp_size", 1)) != 1
             or parallelism is None
-            or parallelism.ep_size != 1
+            # EP prefill (ep_size == world_size) groups deterministically from
+            # host-side cu_seqlens, identical on every rank, so the MoE
+            # dispatch/combine collectives stay aligned across groups.
+            or parallelism.ep_size not in (1, parallelism.world_size)
             or parallelism.world_size != parallelism.tp_size
             or cu_seqlens.device.type != "cpu"):
         return None

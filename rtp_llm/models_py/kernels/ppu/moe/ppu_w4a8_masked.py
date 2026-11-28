@@ -54,6 +54,63 @@ def _swiglu_masked_token_fp8(
 _SWIGLU_PROGRAMS = 32
 
 
+@triton.jit
+def _quant_masked_token_fp8(
+    x,
+    payload,
+    scales,
+    counts,
+    in_e,
+    in_m,
+    out_e,
+    out_m,
+    sc_e,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    expert = tl.program_id(1)
+    rows = tl.load(counts + expert)
+    col = tl.arange(0, BLOCK)
+    mask = col < K
+    for row in tl.range(tl.program_id(0), rows, tl.num_programs(0)):
+        base = x + expert.to(tl.int64) * in_e + row.to(tl.int64) * in_m
+        value = tl.load(base + col, mask, 0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(value), 0), 1.0e-4)
+        quant = tl.minimum(tl.maximum(value * tl.div_rn(448.0, amax), -448.0), 448.0)
+        out = payload + expert.to(tl.int64) * out_e + row.to(tl.int64) * out_m
+        tl.store(out + col, quant, mask)
+        tl.store(scales + expert.to(tl.int64) * sc_e + row, amax / 448.0)
+
+
+def quant_masked_token_fp8(x, counts, programs=_SWIGLU_PROGRAMS, out=None):
+    """[E, M, K] BF16 -> ([E, M, K] E4M3, [E, M, 1] FP32); valid rows only.
+
+    Per-row amax/448, same contract as the SwiGLU requant above. Used by the
+    Prefill masked-W4A8 path after the BF16 DeepEP scatter.
+    """
+    e, m, k = x.shape
+    if out is None:
+        payload = torch.empty((e, m, k), dtype=torch.float8_e4m3fn, device=x.device)
+        scales = torch.empty((e, m, 1), dtype=torch.float32, device=x.device)
+    else:
+        payload, scales = out
+    _quant_masked_token_fp8[(programs, e)](
+        x,
+        payload,
+        scales,
+        counts,
+        x.stride(0),
+        x.stride(1),
+        payload.stride(0),
+        payload.stride(1),
+        scales.stride(0),
+        K=k,
+        BLOCK=triton.next_power_of_2(k),
+        num_warps=8,
+    )
+    return payload, scales
+
+
 def swiglu_masked_token_fp8(gate_up, counts, swiglu_limit=None, programs=_SWIGLU_PROGRAMS, out=None):
     """[E, M, 2H] BF16 gate|up -> ([E, M, H] E4M3, [E, M, 1] FP32); valid rows only."""
     e, m, two_h = gate_up.shape

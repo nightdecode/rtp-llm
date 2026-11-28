@@ -471,7 +471,7 @@ def _quantize_block128_ue8m0_fp8(
 
 
 def _prepare_mxfp4_as_nvfp4(
-    packed: torch.Tensor, scale: torch.Tensor, deep_gemm
+    packed: torch.Tensor, scale: torch.Tensor, deep_gemm, mode=None
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Represent checkpoint K32 MXFP4 scales exactly in the NVFP4 ABI."""
 
@@ -510,8 +510,10 @@ def _prepare_mxfp4_as_nvfp4(
     expected = scale_fp32.repeat_interleave(2, -1)
     if not torch.equal(restored, expected):
         raise RuntimeError("checkpoint MXFP4 scales are not exactly representable")
+    if mode is None:
+        mode = deep_gemm.PreprocessMode.W4A8_NVFP4
     prepared = deep_gemm.preprocess_weights_and_scales(
-        deep_gemm.PreprocessMode.W4A8_NVFP4,
+        mode,
         False,
         packed.view(torch.uint8).contiguous(),
         native,

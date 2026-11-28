@@ -70,6 +70,22 @@ class PpuModuleProvider:
     def build_shared_expert_executor(self, **kwargs):
         from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_shared_expert import PpuSharedExpertExecutor
 
+        # EP Prefill: run the shared expert on an auxiliary stream starting
+        # before routing, so it overlaps the gate + DeepEP dispatch + routed
+        # GEMMs instead of serializing behind them (~2 ms per layer per rank).
+        # Only PpuEPMoE builds executors through this provider; the TP prefill
+        # path has its own SharedPhases overlap.  Scheduling-only change.
+        if self._bool("DSV4_PPU_PREFILL_SHARED_OVERLAP", True):
+            pool = getattr(self, "_shared_expert_stream_pool", None)
+            if pool is None:
+                from rtp_llm.models_py.kernels.ppu.runtime import PpuStreamPool
+
+                pool = PpuStreamPool()
+                self._shared_expert_stream_pool = pool
+            return PpuSharedExpertExecutor(
+                stream_pool=pool,
+                start_before_routing=True,
+            )
         return PpuSharedExpertExecutor()
 
     def run_hc_prenorm(self, *args: Any, **kwargs: Any) -> Any:
@@ -198,11 +214,27 @@ class PpuModuleProvider:
         from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_ep_moe import PpuEPMoE
         from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_legacy_deepep import PpuLegacyDeepEPStrategy
 
+        backend = self.execution_options.get(
+            "DSV4_PPU_PREFILL_MOE_BACKEND", "deepep_fp4"
+        )
+        strategy_type = PpuLegacyDeepEPStrategy
+        strategy_kwargs = {"options": self.execution_options}
+        if backend == "deepep_w4a8":
+            from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_deepep_w4a8_normal import (
+                PpuDeepEPW4A8NormalStrategy,
+            )
+
+            strategy_type = PpuDeepEPW4A8NormalStrategy
+            strategy_kwargs = {}
+        elif backend != "deepep_fp4":
+            raise ValueError(
+                "DSV4_PPU_PREFILL_MOE_BACKEND must be deepep_fp4 or deepep_w4a8"
+            )
         return PpuEPMoE(
             *args,
             platform_provider=self,
-            strategy_type=PpuLegacyDeepEPStrategy,
-            strategy_kwargs={"options": self.execution_options},
+            strategy_type=strategy_type,
+            strategy_kwargs=strategy_kwargs,
             **kwargs,
         )
 
