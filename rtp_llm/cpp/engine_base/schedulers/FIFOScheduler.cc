@@ -36,18 +36,23 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                          static_cast<size_t>(std::max<int64_t>(parallelism_config.tp_size, 1)) :
                          1),
     fake_stream_poll_ms_(
-        normalizeFakeStreamPollMs(autil::EnvUtil::getEnv("RTP_FIFO_FAKE_STREAM_POLL_MS", 10))) {
+        normalizeFakeStreamPollMs(autil::EnvUtil::getEnv("RTP_FIFO_FAKE_STREAM_POLL_MS", 10))),
+    decode_barrier_batch_(static_cast<size_t>(
+        std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_BATCH", 0), 0))),
+    decode_barrier_timeout_ms_(
+        std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_TIMEOUT_MS", 600000), 1000)) {
     RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu], "
                      "max_batch_tokens_without_cache is [%zu], cp_force_single_prefill is [%d], "
                      "prefill_cp_size is [%zu], max_inited_kv_cache_streams is [%zu], "
-                     "fake_stream_poll_ms is [%d]",
+                     "fake_stream_poll_ms is [%d], decode_barrier_batch is [%zu]",
                      max_generate_batch_size_,
                      max_batch_tokens_size_,
                      max_batch_tokens_without_cache_,
                      force_single_prefill_,
                      prefill_cp_size_,
                      max_inited_kv_cache_streams_,
-                     fake_stream_poll_ms_);
+                     fake_stream_poll_ms_,
+                     decode_barrier_batch_);
 }
 
 FIFOScheduler::~FIFOScheduler() {
@@ -354,6 +359,9 @@ bool FIFOScheduler::waitPredicate() {
     // Check streams directly without calling empty() which acquires lock_ (already held by schedule())
     // Pending loads and capacity-blocked waiters are polled by the timed wait below. They are not
     // wakeup events themselves, otherwise a retryable KV shortage spins the scheduler.
+    if (isDecodeBarrierHolding()) {
+        return stop_ || schedule_trigger_ || !pending_decode_streams_.empty();
+    }
     return stop_ || schedule_trigger_ || !running_streams_.empty() || !pending_decode_streams_.empty();
 }
 
@@ -863,6 +871,36 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         // All context candidates were terminal/invalid. Restore any deferred decode work now.
         if (partitionChunkContinuations()) {
             evaluateAndUpdateStreams(running_streams_);
+        }
+    }
+
+    if (pd_sep_config_.role_type == RoleType::DECODE && decode_barrier_batch_ > 0) {
+        if (running_streams_.empty() && loading_cache_streams_.empty() && waiting_streams_.empty()) {
+            if (decode_barrier_open_ || decode_barrier_first_ready_ms_ != 0) {
+                RTP_LLM_LOG_INFO("[DSV4_DECODE_BARRIER] drained all streams; re-arming barrier (target=%zu)",
+                                 decode_barrier_batch_);
+            }
+            decode_barrier_open_           = false;
+            decode_barrier_first_ready_ms_ = 0;
+        } else if (!decode_barrier_open_ && !running_streams_.empty()) {
+            const int64_t now_ms = autil::TimeUtility::currentTimeInMilliSeconds();
+            if (decode_barrier_first_ready_ms_ == 0) {
+                decode_barrier_first_ready_ms_ = now_ms;
+            }
+            const bool reached   = running_streams_.size() >= decode_barrier_batch_;
+            const bool timed_out = (now_ms - decode_barrier_first_ready_ms_) >= decode_barrier_timeout_ms_;
+            if (reached || timed_out) {
+                decode_barrier_open_ = true;
+                RTP_LLM_LOG_INFO("[DSV4_DECODE_BARRIER] releasing batch=%zu (target=%zu, waited_ms=%ld, timed_out=%d)",
+                                 running_streams_.size(),
+                                 decode_barrier_batch_,
+                                 now_ms - decode_barrier_first_ready_ms_,
+                                 static_cast<int>(timed_out));
+            } else {
+                reportMetrics();
+                last_schedule_time_ = now_ms;
+                return ScheduleOutput{};
+            }
         }
     }
 

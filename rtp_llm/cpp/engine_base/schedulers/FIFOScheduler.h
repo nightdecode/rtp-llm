@@ -139,6 +139,18 @@ private:
     const int            fake_stream_poll_ms_     = 10;
     std::atomic<int64_t> keepalive_timeout_count_ = 0;
 
+    // Optional decode benchmark barrier (env DSV4_DECODE_BARRIER_BATCH, default 0 = disabled).
+    // When > 0 on DECODE role, holds KV-ready running streams until at least this many
+    // accumulate (or timeout expires) before releasing the whole batch together.
+    const size_t  decode_barrier_batch_          = 0;
+    const int64_t decode_barrier_timeout_ms_     = 600000;
+    bool          decode_barrier_open_           = false;
+    int64_t       decode_barrier_first_ready_ms_ = 0;
+    bool          isDecodeBarrierHolding() const {
+        return pd_sep_config_.role_type == RoleType::DECODE && decode_barrier_batch_ > 0 && !decode_barrier_open_
+               && running_streams_.size() < decode_barrier_batch_;
+    }
+
     // Consumed (exchanged to 0) from the const fillExtraMetrics() reporting hook.
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;
     AdmissionLane                active_admission_lane_        = AdmissionLane::NONE;
