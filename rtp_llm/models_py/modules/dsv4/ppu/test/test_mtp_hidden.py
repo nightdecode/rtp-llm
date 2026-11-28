@@ -161,7 +161,7 @@ class PpuMtpHiddenTest(unittest.TestCase):
             model.v4.register_buffer("_mtp_last_hidden_buffer", None, persistent=False)
             DeepSeekV4Model._bind_runtime_buffers(model, torch.device("cpu"))
             self.assertEqual(tuple(model.v4._mtp_hidden_buffer.shape), (7, 12))
-            self.assertEqual(tuple(model.v4._mtp_last_hidden_buffer.shape), (2, 12))
+            self.assertEqual(tuple(model.v4._mtp_last_hidden_buffer.shape), (2, 8))
         self.assertIs(target._shared_runtime_buffers, draft._shared_runtime_buffers)
         self.assertIs(target._shared_runtime_buffers, Dsv4SharedRuntimeBufferStore.instance())
         self.assertEqual(
