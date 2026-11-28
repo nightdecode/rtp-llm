@@ -792,7 +792,7 @@ torch::Tensor execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor
         || !weight.is_contiguous()) {
         return torch::Tensor();
     }
-    int64_t max_m = 256;
+    int64_t max_m = 512;
     if (const char* max_m_env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M"); max_m_env != nullptr && *max_m_env) {
         const auto parsed = std::strtoll(max_m_env, nullptr, 10);
         if (parsed > 0) {

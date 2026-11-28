@@ -120,7 +120,7 @@ def _get_hca_scratch(device, tokens):
         return buf[:tokens]
     if torch.cuda.is_current_stream_capturing():
         return torch.empty((tokens, 512), device=device, dtype=torch.float32)
-    cap = max(tokens, 128)
+    cap = max(tokens, 512)
     buf = torch.empty((cap, 512), device=device, dtype=torch.float32)
     _SCRATCH_BY_DEVICE[device] = buf
     return buf[:tokens]

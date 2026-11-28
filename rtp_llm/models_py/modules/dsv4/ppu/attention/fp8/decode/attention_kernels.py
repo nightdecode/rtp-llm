@@ -13,7 +13,10 @@ from rtp_llm.models_py.modules.dsv4.fp8.decode.fp8_sparse_attn_decode_op import 
 # tokens per rank: as 48 one-token rows the scheduler spreads them like 48
 # requests and needs fewer partial results to combine. Each token keeps its own
 # indices and its request's length bound, so only the reduction order changes.
-_DECODE_ATTN_TOKEN_ROWS = os.environ.get("DSV4_PPU_DECODE_ATTN_TOKEN_ROWS", "0") == "1"
+_DECODE_ATTN_TOKEN_ROWS_RAW = os.environ.get("DSV4_PPU_DECODE_ATTN_TOKEN_ROWS", "0").strip().lower()
+_DECODE_ATTN_TOKEN_ROWS = _DECODE_ATTN_TOKEN_ROWS_RAW == "1"
+_DECODE_ATTN_TOKEN_ROWS_AUTO = _DECODE_ATTN_TOKEN_ROWS_RAW == "auto"
+_DECODE_ATTN_TOKEN_ROWS_MAX_BS = int(os.environ.get("DSV4_PPU_DECODE_ATTN_TOKEN_ROWS_MAX_BS", "16"))
 
 
 def _use_token_rows(bsz: int, q_len: int) -> bool:
@@ -21,7 +24,15 @@ def _use_token_rows(bsz: int, q_len: int) -> bool:
     # one-request warmup of the main model's SWA layer faults with 6 one-token
     # rows (all other batch sizes, capture and replay run), and the same call
     # with identical inputs does not fault on an isolated card. Cause unknown.
-    return _DECODE_ATTN_TOKEN_ROWS and q_len > 1 and bsz > 1
+    # At large batch (bsz > 16 on 39-SM M890P), keeping [B, q_len] lets all
+    # speculative query tokens share one KV read instead of reading KV q_len x.
+    if q_len <= 1 or bsz <= 1:
+        return False
+    if _DECODE_ATTN_TOKEN_ROWS:
+        return True
+    if _DECODE_ATTN_TOKEN_ROWS_AUTO:
+        return bsz <= _DECODE_ATTN_TOKEN_ROWS_MAX_BS
+    return False
 
 
 def _token_rows(tensor: torch.Tensor) -> torch.Tensor:

@@ -1,5 +1,6 @@
 """PPU reciprocal-square-root compressor kernels; shared validation stays upstream."""
 
+import os
 from typing import Optional
 
 import torch
@@ -712,6 +713,7 @@ def run_fused_compress_kv_write(
         seq_start_per_req = positions
         cu_seq_per_req = positions
 
+    hca_split_max_n = int(os.environ.get("DSV4_PPU_HCA_SPLIT_MAX_N", "512"))
     if (
         (disable_raw_path or (
             is_decode and batched
@@ -723,7 +725,7 @@ def run_fused_compress_kv_write(
         and compress_ratio == 128
         and not overlap
         and state_width == 512
-        and 0 < N <= 128
+        and 0 < N <= hca_split_max_n
         and hca_split
     ):
         from rtp_llm.models_py.kernels.ppu.attention.ppu_hca_split import hca_decode_split

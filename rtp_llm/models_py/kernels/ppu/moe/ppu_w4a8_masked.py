@@ -50,18 +50,23 @@ def _swiglu_masked_token_fp8(
 
 
 # Programs per expert. Each program walks rows ``pid, pid + programs, ...``;
-# decode experts receive ~4-40 rows. One card, 32 experts with 4-20 rows:
-# 4 programs take 14.4 us, 16 take 10.3 us, 32 take 8.7 us (the engine timeline
-# showed 32 us per layer with 4). Override via DSV4_PPU_SWIGLU_MASKED_PROGRAMS.
+# small-batch decode experts receive ~4-40 rows (32 programs -> 8.7 us), while
+# high-batch decode (m >= 1024, bs=32/64/rank) can see 200-1100 skewed rows per
+# hot expert where 128 programs cuts straggler latency from 97.6 us -> 47.6 us
+# (2.05x faster) and moderate routing from 39.0 -> 31.4 us.
+# Override via DSV4_PPU_SWIGLU_MASKED_PROGRAMS.
 _SWIGLU_PROGRAMS = 32
+_SWIGLU_HIGHBS_PROGRAMS = 128
 
 
-def _default_swiglu_programs() -> int:
+def _default_swiglu_programs(max_rows: int = 0) -> int:
     raw = os.environ.get("DSV4_PPU_SWIGLU_MASKED_PROGRAMS")
     if not raw:
-        return _SWIGLU_PROGRAMS
+        return _SWIGLU_HIGHBS_PROGRAMS if max_rows >= 1024 else _SWIGLU_PROGRAMS
     val = int(raw)
-    return val if val > 0 else _SWIGLU_PROGRAMS
+    if val > 0:
+        return val
+    return _SWIGLU_HIGHBS_PROGRAMS if max_rows >= 1024 else _SWIGLU_PROGRAMS
 
 
 @triton.jit
@@ -123,9 +128,9 @@ def quant_masked_token_fp8(x, counts, programs=_SWIGLU_PROGRAMS, out=None):
 
 def swiglu_masked_token_fp8(gate_up, counts, swiglu_limit=None, programs=None, out=None):
     """[E, M, 2H] BF16 gate|up -> ([E, M, H] E4M3, [E, M, 1] FP32); valid rows only."""
-    if programs is None:
-        programs = _default_swiglu_programs()
     e, m, two_h = gate_up.shape
+    if programs is None:
+        programs = _default_swiglu_programs(m)
     h = two_h // 2
     if out is None:
         payload = torch.empty((e, m, h), dtype=torch.float8_e4m3fn, device=gate_up.device)

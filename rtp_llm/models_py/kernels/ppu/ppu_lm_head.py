@@ -81,7 +81,7 @@ def bf16_lm_head_route_a(
         return None
     m, k = int(hidden.shape[0]), int(hidden.shape[1])
     n, wk = int(weight.shape[0]), int(weight.shape[1])
-    max_m = int(os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M", "256"))
+    max_m = int(os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M", "512"))
     if (
         m <= 0
         or m > max_m

@@ -97,9 +97,15 @@ class CompressorNormDispatchTest(unittest.TestCase):
             split.assert_called_once()
             baseline.__getitem__.assert_not_called()
 
+            split.reset_mock()
+            baseline.reset_mock()
+            self._write(hca_split=True, tokens=384)
+            split.assert_called_once()
+            baseline.__getitem__.assert_not_called()
+
             for kwargs in (
                 {},
-                {"hca_split": True, "tokens": 129},
+                {"hca_split": True, "tokens": 513},
                 {"hca_split": True, "overlap": True},
                 {"hca_split": True, "is_decode": False, "disable_raw_path": False},
             ):

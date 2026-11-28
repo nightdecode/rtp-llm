@@ -19,12 +19,16 @@ from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_deepep_fp4 import (
     take_raw_routed_mxfp4_weights,
 )
 
-# (num_sms, block_m, block_n, block_k, warp_m, warp_n, warp_k, stages, n_expand).
-# One PPU card, 32 experts, G1 (4096 x 4096): with 4-20 valid rows per expert
-# the default selection takes 174 us and this tile 165 us; with 0-40 rows
-# (skewed routing) BlockM16 tiles revisit and re-decode the weights for a
-# second row block (258-269 us) while this BlockM32 tile takes 190 us.
+# (block_m, block_n, block_k, warp_m, warp_n, warp_k, stages, n_expand).
+# Small-batch decode (expected_m < 36, e.g. bs=8/rank -> 4-20 valid rows/expert):
+# BlockM32 avoids revisiting weights for 0-40 rows (165-190 us vs 258-269 us).
 _DECODE_TILE = (32, 128, 128, 32, 32, 128, 2, 1)
+# High-batch decode (expected_m >= 36, e.g. bs=32/64/rank -> avg 36-72, tail 200-1100
+# rows/expert): BlockM64 x BlockN256 halves MXFP4 weight reloads and doubles N reuse,
+# cutting cold-L2 G1+G2 from 575/638/832 us -> 499/543/645 us (bit-exact diff=0.0)
+# and slashing EP8 straggler wait inside DeepEP low_latency_combine.
+_HIGHBS_DECODE_TILE = (64, 256, 128, 64, 64, 128, 2, 1)
+_HIGHBS_EXPECTED_M_THRESHOLD = 36
 
 
 class _SharedExpertResources:
@@ -74,11 +78,19 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
         ):
             raise RuntimeError("DeepEP W4A8 requires Route A's masked FP8 x MXFP4 GEMM")
         self._deep_gemm = route_a
-        tile = os.environ.get("DSV4_PPU_W4A8_MOE_TILE", "decode")
-        if tile not in ("decode", "auto"):
-            raise ValueError("DSV4_PPU_W4A8_MOE_TILE must be decode or auto")
+        tile = os.environ.get("DSV4_PPU_W4A8_MOE_TILE", "adaptive")
+        if tile not in ("adaptive", "decode", "highbs", "auto"):
+            raise ValueError("DSV4_PPU_W4A8_MOE_TILE must be adaptive, decode, highbs, or auto")
+        self._tile_mode = tile
         num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-        self._configs = (num_sms, *_DECODE_TILE) if tile == "decode" else None
+        self._decode_cfg = (num_sms, *_DECODE_TILE)
+        self._highbs_cfg = (num_sms, *_HIGHBS_DECODE_TILE)
+        if tile == "decode":
+            self._configs = self._decode_cfg
+        elif tile == "highbs":
+            self._configs = self._highbs_cfg
+        else:
+            self._configs = None
         self._logged_layout = False
 
     def setup_weights(self, layer_weights):
@@ -116,12 +128,21 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
         )
         if scale.dim() == 3 and scale.shape[1] == 1 and scale.shape[2] != 1:
             scale = scale.transpose(1, 2).contiguous()
+        expected_m = self.expected_rows(x.shape[0])
+        if self._tile_mode == "adaptive":
+            cfg = (
+                self._highbs_cfg
+                if expected_m >= _HIGHBS_EXPECTED_M_THRESHOLD
+                else self._decode_cfg
+            )
+        else:
+            cfg = self._configs
         if not self._logged_layout:
             self._logged_layout = True
             logging.info(
-                "[ppu-deepep-w4a8] dispatch payload %s %s, scale %s %s, counts %s, tile %s",
+                "[ppu-deepep-w4a8] dispatch payload %s %s, scale %s %s, counts %s, expected_m %d, tile %s",
                 tuple(payload.shape), payload.dtype, tuple(scale.shape), scale.dtype,
-                tuple(counts.shape), self._configs,
+                tuple(counts.shape), expected_m, cfg,
             )
         combine_slot = buffer.get_next_low_latency_combine_buffer(handle)
         stream, workspace = _RESOURCES.bind(
@@ -136,10 +157,10 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
                 self._w2,
                 counts,
                 inter=self.cfg.moe_inter_dim,
-                expected_m=self.expected_rows(x.shape[0]),
+                expected_m=expected_m,
                 swiglu_limit=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
                 out=combine_slot,
-                configs=self._configs,
+                configs=cfg,
                 workspace=workspace,
             )
         caller.wait_stream(stream)
