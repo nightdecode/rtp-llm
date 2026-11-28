@@ -105,6 +105,13 @@ void fusedStridedCopy(const FusedStridedCopyParams& params);
 GreedyOutput     execSampleGreedy(const GreedyParams& params);
 torch::Tensor    execSampleFromProbs(const torch::Tensor& probabilities);
 torch::Tensor    execRowArgmax(const torch::Tensor& values);
+torch::Tensor    execDSparkMarkovGreedyChain(const torch::Tensor& base_logits,
+                                             const torch::Tensor& anchors,
+                                             const torch::Tensor& markov_w1,
+                                             const torch::Tensor& markov_w2,
+                                             int64_t              draft_vocab_size,
+                                             int64_t              propose_step,
+                                             const torch::Tensor& d2t_map);
 BeamSearchOutput execSampleBeamSearch(BeamSearchParams params);
 void             execRejectionSampling(const RejectionSamplingParams& params);
 void             execMappingDraft2Target(const MappingDraft2TargetParams& params);

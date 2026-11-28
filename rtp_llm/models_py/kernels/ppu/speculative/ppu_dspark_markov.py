@@ -97,6 +97,19 @@ def _dspark_markov_argmax_stage2(
 _PARTIAL_SCRATCH = {}
 _BLOCK_N = 128
 _BLOCK_K = 64
+_M890P_DEVICE_CACHE = {}
+
+
+def _is_m890p_device(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _M890P_DEVICE_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    ok = torch.cuda.get_device_name(idx) == "ZW-M890P"
+    _M890P_DEVICE_CACHE[idx] = ok
+    return ok
 
 
 def _get_partial_buffers(device, batch, num_blocks):
@@ -196,3 +209,87 @@ def dspark_markov_greedy_step(
     if d2t_map is not None:
         return d2t_map.index_select(0, draft_tokens)
     return draft_tokens
+
+
+def dspark_markov_greedy_chain(
+    base_logits: torch.Tensor,
+    anchors: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    draft_vocab_size: int,
+    propose_step: int,
+    d2t_map: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Run all greedy DSpARK Markov proposal steps in one Python invocation.
+
+    Returns a contiguous ``[B, propose_step]`` int32 CUDA tensor matching
+    ``SpeculativeSampler::sampleDSparkDraftGreedy``, or ``None`` if inputs fall
+    outside the fused M890P Tensor-Cell contract so C++ falls back cleanly.
+    """
+    if propose_step <= 0 or draft_vocab_size <= 0:
+        return None
+    if (
+        not base_logits.is_cuda
+        or not anchors.is_cuda
+        or not markov_w1.is_cuda
+        or not markov_w2.is_cuda
+        or not _is_m890p_device(base_logits.device)
+    ):
+        return None
+    batch = int(anchors.numel())
+    if (
+        batch <= 0
+        or batch > 64
+        or base_logits.ndim != 2
+        or markov_w1.ndim != 2
+        or markov_w2.ndim != 2
+        or base_logits.dtype != torch.float32
+        or markov_w1.dtype != torch.bfloat16
+        or markov_w2.dtype != torch.bfloat16
+        or base_logits.shape[0] != batch * propose_step
+        or base_logits.shape[1] < draft_vocab_size
+        or markov_w2.shape[0] != draft_vocab_size
+        or markov_w1.shape[1] != markov_w2.shape[1]
+        or markov_w2.shape[1] <= 0
+        or markov_w2.shape[1] % _BLOCK_K != 0
+        or base_logits.stride(1) != 1
+        or markov_w1.stride(1) != 1
+        or markov_w2.stride(1) != 1
+    ):
+        return None
+    if d2t_map is not None and (not d2t_map.is_cuda or d2t_map.ndim != 1):
+        return None
+
+    proposal_logits = base_logits.narrow(1, 0, draft_vocab_size).view(
+        batch, propose_step, draft_vocab_size
+    )
+    prev = anchors.reshape(batch)
+    if prev.dtype != torch.int64:
+        prev = prev.to(torch.int64)
+    step_tokens = torch.empty(
+        (propose_step, batch), device=base_logits.device, dtype=torch.int64
+    )
+    if d2t_map is None:
+        for step in range(propose_step):
+            prev = dspark_markov_greedy_step(
+                prev,
+                markov_w1,
+                markov_w2,
+                proposal_logits.select(1, step),
+                out=step_tokens[step],
+            )
+        return step_tokens.transpose(0, 1).to(torch.int32).contiguous()
+
+    cols = []
+    for step in range(propose_step):
+        mapped = dspark_markov_greedy_step(
+            prev,
+            markov_w1,
+            markov_w2,
+            proposal_logits.select(1, step),
+            d2t_map=d2t_map,
+            out=step_tokens[step],
+        )
+        cols.append(mapped)
+        prev = mapped if mapped.dtype == torch.int64 else mapped.to(torch.int64)
+    return torch.stack(cols, dim=1).to(torch.int32).contiguous()

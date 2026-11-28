@@ -117,6 +117,24 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraftGreedy(const torch::Tensor& b
                             "DSpARK C++ lm_head must emit contiguous CUDA FP32 [B*gamma,vocab_padded] logits with "
                             "vocab_padded >= draft vocab size");
 
+#if defined(USE_PPU) && USE_PPU
+    if (markov_w1.scalar_type() == torch::kBFloat16 && markov_w2.scalar_type() == torch::kBFloat16) {
+        auto fused_tokens = execDSparkMarkovGreedyChain(base_logits,
+                                                        anchors,
+                                                        markov_w1,
+                                                        markov_w2,
+                                                        static_cast<int64_t>(draft_vocab_size),
+                                                        static_cast<int64_t>(propose_step_),
+                                                        d2t_map_);
+        if (fused_tokens.defined()) {
+            SamplerOutput output;
+            output.token_ids                = std::move(fused_tokens);
+            output.token_ids_are_point_mass = true;
+            return output;
+        }
+    }
+#endif
+
     auto previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
     auto proposal_logits =
         base_logits.narrow(1, 0, draft_vocab_size)

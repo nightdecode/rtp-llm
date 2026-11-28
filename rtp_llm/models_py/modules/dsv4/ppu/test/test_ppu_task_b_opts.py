@@ -171,6 +171,7 @@ class PpuTaskBOptimizationsTest(unittest.TestCase):
     @torch.inference_mode()
     def test_dspark_markov_fused_greedy_parity_and_graph(self):
         from rtp_llm.models_py.kernels.ppu.speculative.ppu_dspark_markov import (
+            dspark_markov_greedy_chain,
             dspark_markov_greedy_step,
         )
 
@@ -179,9 +180,11 @@ class PpuTaskBOptimizationsTest(unittest.TestCase):
         w1 = torch.randn((vocab, rank), device=device, dtype=torch.bfloat16) * 0.1
         w2 = torch.randn((vocab, rank), device=device, dtype=torch.bfloat16) * 0.1
         base_logits = torch.randn((bsz, gamma, vocab), device=device, dtype=torch.float32) * 3.0
-        prev = torch.randint(0, vocab, (bsz,), device=device, dtype=torch.int64)
+        anchors = torch.randint(0, vocab, (bsz,), device=device, dtype=torch.int32)
+        prev = anchors.to(torch.int64)
         out = torch.empty((bsz,), device=device, dtype=torch.int64)
 
+        ref_cols = []
         for step in range(gamma):
             prop_step = base_logits.select(1, step)  # strided [B, V] view!
             ref = (
@@ -191,7 +194,43 @@ class PpuTaskBOptimizationsTest(unittest.TestCase):
             got = dspark_markov_greedy_step(prev, w1, w2, prop_step, out=out)
             torch.cuda.synchronize()
             self.assertTrue(torch.equal(got, ref), f"Markov argmax mismatch at step={step}")
+            ref_cols.append(ref)
             prev = got
+
+        # Full chain helper (matching C++ SpeculativeSampler::sampleDSparkDraftGreedy)
+        ref_chain = torch.stack(ref_cols, dim=1).to(torch.int32)
+        padded_logits = torch.cat(
+            [base_logits.reshape(bsz * gamma, vocab), torch.full((bsz * gamma, 64), 1e6, device=device)],
+            dim=1,
+        ).contiguous()
+        got_chain = dspark_markov_greedy_chain(padded_logits, anchors, w1, w2, vocab, gamma)
+        torch.cuda.synchronize()
+        self.assertIsNotNone(got_chain)
+        self.assertEqual(got_chain.dtype, torch.int32)
+        self.assertEqual(tuple(got_chain.shape), (bsz, gamma))
+        self.assertTrue(got_chain.is_contiguous())
+        self.assertTrue(torch.equal(got_chain, ref_chain))
+
+        # Verify d2t_map mapping path
+        d2t_map = torch.randperm(vocab, device=device, dtype=torch.int32)
+        prev_d2t = anchors.to(torch.int64)
+        ref_d2t_cols = []
+        for step in range(gamma):
+            prop_step = base_logits.select(1, step)
+            draft_tok = (
+                torch.mm(w1.index_select(0, prev_d2t), w2.t(), out_dtype=torch.float32)
+                + prop_step
+            ).argmax(-1)
+            mapped_tok = d2t_map.index_select(0, draft_tok)
+            ref_d2t_cols.append(mapped_tok)
+            prev_d2t = mapped_tok.to(torch.int64)
+        ref_d2t_chain = torch.stack(ref_d2t_cols, dim=1).to(torch.int32)
+        got_d2t_chain = dspark_markov_greedy_chain(
+            padded_logits, anchors, w1, w2, vocab, gamma, d2t_map=d2t_map
+        )
+        torch.cuda.synchronize()
+        self.assertIsNotNone(got_d2t_chain)
+        self.assertTrue(torch.equal(got_d2t_chain, ref_d2t_chain))
 
         # CUDA Graph capture & replay
         prop0 = base_logits.select(1, 0)
