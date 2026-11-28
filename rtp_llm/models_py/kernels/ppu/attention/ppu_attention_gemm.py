@@ -1,5 +1,6 @@
 """Qualified M890P decode tiles for the DSV4 attention projections."""
 
+import os
 from functools import lru_cache
 
 # (groups, N, K) -> M -> (block M, block N, warp M, warp N, stages).
@@ -48,6 +49,29 @@ _LARGE_EP_TILES = {
     (1, 4096, 8192): {m: (16, 64, 16, 16, 4) for m in (2, 4, 6, 12)},
 }
 
+# High-batch Decode (bs=64/rank: M=384 verify, M=320 draft) on 39-SM ZW-M890P:
+# Cold-ring CUDA Graph microbench vs library default (all diff=0.00e+00):
+#   wo_b (1, 4096, 8192):  M=384 80.52 -> 64.71 us (-15.81 us, 32 CTAs = 1 wave!)
+#                          M=320 80.20 -> 64.69 us (-15.51 us)
+#   wq_b (1, 32768, 1024): M=384 92.53 -> 85.00 us ( -7.52 us)
+#                          M=320 90.38 -> 82.35 us ( -8.03 us)
+#   wo_a (8, 1024, 4096):  M=384 77.53 -> 69.35 us ( -8.18 us, 64 CTAs = 2 waves vs 3!)
+#                          M=320 76.20 -> 68.91 us ( -7.29 us)
+_HIGH_BS_TILES = {
+    (1, 4096, 8192): {
+        320: (192, 256, 48, 64, 4),
+        384: (192, 256, 48, 64, 4),
+    },
+    (1, 32768, 1024): {
+        320: (192, 256, 48, 64, 3),
+        384: (192, 256, 48, 64, 3),
+    },
+    (8, 1024, 4096): {
+        320: (192, 256, 48, 64, 4),
+        384: (192, 256, 48, 64, 4),
+    },
+}
+
 
 @lru_cache(maxsize=None)
 def _config(tile, k, sms):
@@ -67,6 +91,8 @@ def decode_attention_gemm_config(
     process environment for topology.
     """
     tile = _TILES.get((groups, n, k), {}).get(m)
+    if tile is None and os.environ.get("DSV4_PPU_HIGHBS_ATTN_TILES", "1") != "0":
+        tile = _HIGH_BS_TILES.get((groups, n, k), {}).get(m)
     if tile is None and ep_size in (16, 32):
         tile = _LARGE_EP_TILES.get((groups, n, k), {}).get(m)
     if (
