@@ -1,5 +1,6 @@
 """Fuse DeepSeek V4's BF16 Q normalization and partial rotary embedding."""
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -92,12 +93,14 @@ def q_norm_rope(x, freqs_cis, rope_head_dim=64, *, eps=1e-6, out=None):
     out = torch.empty_like(x) if out is None else out
     if x.numel():
         rows = x.numel() // 512
-        if rows >= 65536:
-            # Large Prefill grids: one warp per row beats multi-warp blocks —
-            # the 512-wide reduction stays in warp shuffles (no shared-memory
-            # round trip or block barrier), 2.4x faster at [65536, 64, 512]
-            # (3538 vs 8481 us).  Reduction order differs from the block path
-            # at FP32-rounding level; the small-grid Decode path is unchanged.
+        warps1_min_rows = (
+            65536 if os.environ.get("DSV4_PPU_Q_NORM_ROPE_WARPS1", "1") == "0" else 2048
+        )
+        if rows >= warps1_min_rows:
+            # Large Prefill & high-bs Decode grids (e.g. bs=64 -> 24,576 rows):
+            # one warp per row beats multi-warp blocks — the 512-wide reduction
+            # stays in warp shuffles (no shared-memory round trip or block barrier),
+            # 2.50x faster on ZW-M890P at [384, 64, 512] (24.5 vs 61.2 us, diff=0.0).
             per_program, warps = 1, 1
         else:
             per_program, warps = 1, 4
