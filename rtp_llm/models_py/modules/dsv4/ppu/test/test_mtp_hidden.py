@@ -152,49 +152,106 @@ class PpuMtpHiddenTest(unittest.TestCase):
             _resolve_mtp_last_hidden_token_capacity=lambda: 2,
         )
 
-    def test_module_mtp_outputs_are_owned_and_keep_target_handoff_alive(self):
-        legacy = self._make_store()
+    def test_target_and_draft_share_singleton_mtp_hidden_storage(self):
         target, draft = self._make_module_model(), self._make_module_model()
         for model in (target, draft):
             model._is_speculative = True
+            model._capture_aux_hidden_layer_ids = (40, 41, 42)
             model.v4.args = model._v4_args
             model.v4.register_buffer("_mtp_last_hidden_buffer", None, persistent=False)
             DeepSeekV4Model._bind_runtime_buffers(model, torch.device("cpu"))
-            self.assertEqual(tuple(model.v4._mtp_hidden_buffer.shape), (7, 8))
-            self.assertEqual(tuple(model.v4._mtp_last_hidden_buffer.shape), (2, 8))
-        target.v4._mtp_hidden_buffer.fill_(3)
-        handoff = DeepSeekV4Model.get_mtp_target_hidden_states(target, 4)
-        draft.v4._mtp_hidden_buffer.fill_(7)
-        self.assertTrue(torch.equal(handoff, torch.full_like(handoff, 3)))
-        self.assertNotEqual(handoff.data_ptr(), draft.v4._mtp_hidden_buffer.data_ptr())
-        self.assertEqual(legacy._subscribers, [])
-        self.assertFalse(Dsv4SharedRuntimeBufferStore.mtp_hidden_requested())
+            self.assertEqual(tuple(model.v4._mtp_hidden_buffer.shape), (7, 12))
+            self.assertEqual(tuple(model.v4._mtp_last_hidden_buffer.shape), (2, 12))
+        self.assertIs(target._shared_runtime_buffers, draft._shared_runtime_buffers)
+        self.assertIs(target._shared_runtime_buffers, Dsv4SharedRuntimeBufferStore.instance())
+        self.assertEqual(
+            target.v4._mtp_hidden_buffer.data_ptr(),
+            draft.v4._mtp_hidden_buffer.data_ptr(),
+        )
+        self.assertTrue(Dsv4SharedRuntimeBufferStore.mtp_hidden_requested())
 
-    def test_module_context_owns_store_and_ignores_legacy_mtp_request(self):
-        legacy = self._make_store(mtp=True)
-        first, second = self._make_module_model(), self._make_module_model()
-        for model in (first, second):
-            DeepSeekV4Model._bind_runtime_buffers(model, torch.device("cpu"))
-            self.assertIsNot(model._shared_runtime_buffers, legacy)
-            self.assertIsNone(model.v4._mtp_hidden_buffer)
-            self.assertEqual(model.v4._prefill_ws_q_rows, 8)
-        self.assertIsNot(first._shared_runtime_buffers, second._shared_runtime_buffers)
-        original = first._shared_runtime_buffers
-        DeepSeekV4Model._bind_runtime_buffers(first, torch.device("cpu"))
-        self.assertIs(first._shared_runtime_buffers, original)
-        self.assertEqual(legacy._subscribers, [])
+    def test_shared_store_rejects_hc_dim_mismatch_and_capacity_growth(self):
+        target = self._make_module_model()
+        target._is_speculative = True
+        target._capture_aux_hidden_layer_ids = (40, 41, 42)
+        target.v4.args = target._v4_args
+        target.v4.register_buffer("_mtp_last_hidden_buffer", None, persistent=False)
+        DeepSeekV4Model._bind_runtime_buffers(target, torch.device("cpu"))
+
+        wrong_width = self._make_module_model()
+        wrong_width._is_speculative = True
+        wrong_width._capture_aux_hidden_layer_ids = ()  # hc_mult=2 -> width 8 != 12
+        wrong_width.v4.args = wrong_width._v4_args
+        with self.assertRaisesRegex(RuntimeError, "incompatible MTP hidden width"):
+            DeepSeekV4Model._bind_runtime_buffers(wrong_width, torch.device("cpu"))
+
+        larger_cap = self._make_module_model()
+        larger_cap._is_speculative = True
+        larger_cap._capture_aux_hidden_layer_ids = (40, 41, 42)
+        larger_cap._resolve_mtp_hidden_token_capacity = lambda: 16
+        larger_cap.v4.args = larger_cap._v4_args
+        with self.assertRaisesRegex(RuntimeError, "cannot grow MTP hidden capacity"):
+            DeepSeekV4Model._bind_runtime_buffers(larger_cap, torch.device("cpu"))
+
+    def test_unchunked_prefill_target_and_dspark_draft_match_capacity_and_share_buffer(self):
+        from rtp_llm.models_py.model_desc.deepseek_v4_ppu.dspark_model import (
+            PpuDeepSeekV4DSparkModel,
+        )
+
+        # Both target and DSpARK draft resolve the same capacity when PREFILL_CHUNK_SIZE=0.
+        self.assertIs(
+            PpuDeepSeekV4DSparkModel._bind_runtime_buffers,
+            DeepSeekV4Model._bind_runtime_buffers,
+        )
+        self.assertIs(
+            PpuDeepSeekV4DSparkModel._resolve_mtp_hidden_token_capacity,
+            DeepSeekV4Model._resolve_mtp_hidden_token_capacity,
+        )
+        models = []
+        for cls in (DeepSeekV4Model, PpuDeepSeekV4DSparkModel):
+            m = object.__new__(cls)
+            torch.nn.Module.__init__(m)
+            m.v4 = _RuntimeModule()
+            m.v4.args = types.SimpleNamespace(
+                dim=4, hc_mult=4, n_heads=8, head_dim=8, tp_size=4,
+                max_seq_len=256, max_tokens_per_rank=256,
+            )
+            m._v4_args = m.v4.args
+            m._shared_runtime_buffers = None
+            m._is_speculative = True
+            m._is_decode_role = False
+            m._prefill_cp_size = 1
+            m._prefill_scheduler_chunked = False
+            m._prefill_scheduler_token_capacity = 256
+            m._max_generate_batch_size = 8
+            m._max_context_batch_size = 32
+            m._gen_num_per_cycle = 5
+            m._capture_aux_hidden_layer_ids = (10, 20, 30)
+            m._bind_runtime_buffers(torch.device("cpu"))
+            models.append(m)
+        target, draft = models
+        self.assertIs(target._shared_runtime_buffers, draft._shared_runtime_buffers)
+        self.assertEqual(tuple(target.v4._mtp_hidden_buffer.shape), (256, 12))
+        self.assertEqual(
+            target.v4._mtp_hidden_buffer.data_ptr(),
+            draft.v4._mtp_hidden_buffer.data_ptr(),
+        )
 
     def test_module_destruction_does_not_leave_weights_in_global_subscribers(self):
-        legacy = self._make_store()
         model = self._make_module_model()
         model.v4.register_parameter("weight", torch.nn.Parameter(torch.ones(2)))
         DeepSeekV4Model._bind_runtime_buffers(model, torch.device("cpu"))
+        store = model._shared_runtime_buffers
         module_ref, weight_ref = weakref.ref(model.v4), weakref.ref(model.v4.weight)
         del model
         gc.collect()
         self.assertIsNone(module_ref())
         self.assertIsNone(weight_ref())
-        self.assertEqual(legacy._subscribers, [])
+        # Binding another module prunes dead weak references.
+        other = self._make_module_model()
+        DeepSeekV4Model._bind_runtime_buffers(other, torch.device("cpu"))
+        self.assertEqual(len(store._subscribers), 1)
+        self.assertIs(store._subscribers[0](), other.v4)
 
     def setUp(self) -> None:
         Dsv4SharedRuntimeBufferStore._reset_for_test()

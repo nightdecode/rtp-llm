@@ -83,8 +83,12 @@ class PpuDeepSeekV4Model(DeepSeekV4Model):
         assert self.v4 is not None
         mtp_hidden = None
         mtp_last_hidden_capacity = None
-        mtp_hidden_enabled = self._is_speculative
+        mtp_hidden_enabled = (
+            self._is_speculative or Dsv4SharedRuntimeBufferStore.mtp_hidden_requested()
+        )
         if mtp_hidden_enabled:
+            if not Dsv4SharedRuntimeBufferStore.mtp_hidden_requested():
+                Dsv4SharedRuntimeBufferStore.enable_mtp_hidden()
             # MTP rows are the pre-hc residual (hc_mult*dim); DSpARK rows are
             # the captured aux features (len(capture_ids)*dim). Target and
             # draft carry the same capture ids in their configs, so both
@@ -125,13 +129,11 @@ class PpuDeepSeekV4Model(DeepSeekV4Model):
             idx_w = 0
         self.v4._bind_prefill_workspace_dims(q_rows, q_dim, full_rows, main_w, idx_w)
 
-        if self._shared_runtime_buffers is None:
-            self._shared_runtime_buffers = Dsv4SharedRuntimeBufferStore(
-                device=device,
-                dtype=torch.bfloat16,
-                mtp_hidden_enabled=mtp_hidden_enabled,
-                mtp_hidden=mtp_hidden,
-            )
+        self._shared_runtime_buffers = Dsv4SharedRuntimeBufferStore.get_or_create(
+            device=device,
+            dtype=torch.bfloat16,
+            mtp_hidden=mtp_hidden,
+        )
         self._shared_runtime_buffers.bind(self.v4)
 
         if mtp_last_hidden_capacity is not None:

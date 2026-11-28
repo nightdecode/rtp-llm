@@ -31,6 +31,7 @@ mode reads tensors from `mw.global_weights[W.*]` and
 
 import logging
 import os
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -147,7 +148,7 @@ class Dsv4SharedRuntimeBufferStore:
             if self._mtp_hidden_enabled
             else None
         )
-        self._subscribers: list[torch.nn.Module] = []
+        self._subscribers: list[weakref.ref[torch.nn.Module]] = []
 
     @classmethod
     def instance(cls) -> "Dsv4SharedRuntimeBufferStore":
@@ -193,6 +194,9 @@ class Dsv4SharedRuntimeBufferStore:
                 mtp_hidden_token_capacity=(
                     int(mtp_hidden.token_capacity) if mtp_hidden is not None else 0
                 ),
+                mtp_hidden_hc_dim=(
+                    int(mtp_hidden.hc_dim) if mtp_hidden is not None else 0
+                ),
             )
         return cls._instance
 
@@ -204,8 +208,18 @@ class Dsv4SharedRuntimeBufferStore:
         self,
         module: torch.nn.Module,
     ) -> Optional[torch.Tensor]:
-        if not any(existing is module for existing in self._subscribers):
-            self._subscribers.append(module)
+        alive: list[weakref.ref[torch.nn.Module]] = []
+        seen = False
+        for ref in self._subscribers:
+            existing = ref()
+            if existing is None:
+                continue
+            alive.append(ref)
+            if existing is module:
+                seen = True
+        if not seen:
+            alive.append(weakref.ref(module))
+        self._subscribers = alive
         self._sync_subscribers()
         return self._views()
 
@@ -213,6 +227,7 @@ class Dsv4SharedRuntimeBufferStore:
         self,
         *,
         mtp_hidden_token_capacity: int,
+        mtp_hidden_hc_dim: int = 0,
     ) -> None:
         if mtp_hidden_token_capacity > self._mtp_hidden_token_capacity:
             raise RuntimeError(
@@ -220,14 +235,29 @@ class Dsv4SharedRuntimeBufferStore:
                 f"from {self._mtp_hidden_token_capacity} to "
                 f"{mtp_hidden_token_capacity} after first bind"
             )
+        if (
+            self._mtp_hidden_enabled
+            and mtp_hidden_hc_dim > 0
+            and mtp_hidden_hc_dim != self._mtp_hidden_hc_dim
+        ):
+            raise RuntimeError(
+                "Dsv4SharedRuntimeBufferStore: incompatible MTP hidden width "
+                f"{mtp_hidden_hc_dim} vs allocated {self._mtp_hidden_hc_dim}"
+            )
 
     def _views(self) -> Optional[torch.Tensor]:
         return self._mtp_hidden_storage
 
     def _sync_subscribers(self) -> None:
         mtp_hidden_buffer = self._views()
-        for module in self._subscribers:
+        alive: list[weakref.ref[torch.nn.Module]] = []
+        for ref in self._subscribers:
+            module = ref()
+            if module is None:
+                continue
+            alive.append(ref)
             module._bind_runtime_buffers(mtp_hidden_buffer)
+        self._subscribers = alive
 
 
 def _resolve_dsv4_moe_strategy(moe_config) -> str:
