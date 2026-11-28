@@ -99,9 +99,21 @@ class AttentionGemmConfigTest(unittest.TestCase):
                     decode_attention_gemm_config(m, n, k, ep_size=ep), original
                 )
 
+    @patch("deep_gemm.jit_kernels.utils.get_num_sms", return_value=39)
+    def test_dspark_m36_m48_wo_tiles(self, _):
+        for m in (36, 48):
+            wo_a = decode_attention_gemm_config(m, 1024, 4096, groups=8, ep_size=8)
+            self.assertIsNotNone(wo_a)
+            self.assertEqual(wo_a[1:7], (64, 256, 128, 32, 64, 4))
+            wo_b = decode_attention_gemm_config(m, 4096, 8192, ep_size=8)
+            self.assertIsNotNone(wo_b)
+            self.assertEqual(wo_b[1:7], (32, 128, 128, 32, 32, 6))
+
     @patch("deep_gemm.jit_kernels.utils.get_num_sms", return_value=20)
     def test_different_sm_allocation_keeps_the_library_dispatcher(self, _):
         self.assertIsNone(decode_attention_gemm_config(4, 4096, 8192, ep_size=32))
+        self.assertIsNone(decode_attention_gemm_config(48, 4096, 8192, ep_size=8))
+        self.assertIsNone(decode_attention_gemm_config(48, 1024, 4096, groups=8, ep_size=8))
 
 
 if __name__ == "__main__":
