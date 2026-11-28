@@ -51,6 +51,26 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
     RTP_LLM_CHECK_WITH_INFO(anchors.defined() && anchors.is_cuda() && anchors.numel() == batch_size,
                             "DSpARK anchors must be a CUDA tensor with one token per request");
 
+#if defined(USE_PPU) && USE_PPU
+    if (markov_w1.scalar_type() == torch::kBFloat16 && markov_w2.scalar_type() == torch::kBFloat16) {
+        auto [fused_tokens, fused_probs] = execDSparkMarkovStochasticChain(base_logits,
+                                                                           anchors,
+                                                                           temperature,
+                                                                           markov_w1,
+                                                                           markov_w2,
+                                                                           static_cast<int64_t>(draft_vocab_size),
+                                                                           static_cast<int64_t>(propose_step_),
+                                                                           d2t_map_);
+        if (fused_tokens.defined() && fused_probs.defined()) {
+            SamplerOutput output;
+            output.token_ids                = std::move(fused_tokens);
+            output.all_probs                = std::move(fused_probs);
+            output.token_ids_are_point_mass = false;
+            return output;
+        }
+    }
+#endif
+
     auto previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
     auto all_probabilities =
         torch::empty({batch_size, static_cast<int64_t>(propose_step_), static_cast<int64_t>(draft_vocab_size)},

@@ -112,6 +112,14 @@ torch::Tensor    execDSparkMarkovGreedyChain(const torch::Tensor& base_logits,
                                              int64_t              draft_vocab_size,
                                              int64_t              propose_step,
                                              const torch::Tensor& d2t_map);
+std::pair<torch::Tensor, torch::Tensor> execDSparkMarkovStochasticChain(const torch::Tensor& base_logits,
+                                                                        const torch::Tensor& anchors,
+                                                                        const torch::Tensor& temperature,
+                                                                        const torch::Tensor& markov_w1,
+                                                                        const torch::Tensor& markov_w2,
+                                                                        int64_t              draft_vocab_size,
+                                                                        int64_t              propose_step,
+                                                                        const torch::Tensor& d2t_map);
 torch::Tensor    execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor& weight);
 BeamSearchOutput execSampleBeamSearch(BeamSearchParams params);
 void             execRejectionSampling(const RejectionSamplingParams& params);

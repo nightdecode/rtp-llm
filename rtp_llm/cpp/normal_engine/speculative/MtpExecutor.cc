@@ -3734,6 +3734,40 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                               kv_cache_kernel_block_id.size(2),
                               batch_size);
         }
+    } else if (!is_linear_attention_model_ && useDeviceInput() && useStreamAsync() && useDropBroadSync()
+               && kv_cache_block_id.defined() && kv_cache_block_id.is_cuda()
+               && kv_cache_block_id.scalar_type() == torch::kInt32 && kv_cache_block_id.dim() == 3
+               && kv_cache_block_id.size(1) == batch_size && kv_cache_kernel_block_id.defined()
+               && kv_cache_kernel_block_id.is_cuda() && kv_cache_kernel_block_id.scalar_type() == torch::kInt32
+               && kv_cache_kernel_block_id.dim() == 3 && kv_cache_kernel_block_id.size(1) == batch_size) {
+        static const bool non_linear_snapshot_enabled = []() {
+            return readEnvFlag("DSV4_PPU_MTP_CACHE_SNAPSHOT",
+                               "mtp-cache-snapshot",
+                               "non_linear_enabled",
+#if defined(USE_PPU) && USE_PPU
+                               /*default_enabled=*/true
+#else
+                               /*default_enabled=*/false
+#endif
+            );
+        }();
+        if (non_linear_snapshot_enabled) {
+            bool all_single_seq = !all_streams.empty();
+            for (const auto& s : all_streams) {
+                if (s->maxBatchSize() != 1 || s->hasNumBeams()) {
+                    all_single_seq = false;
+                    break;
+                }
+            }
+            if (all_single_seq) {
+                // Non-linear attention never mutates/swaps host block tables in
+                // specUpdate(); the existing CUDA page-table tensors stay valid
+                // until a stream crosses a block boundary (caught by
+                // singleBatchNeedBlocks > 0 in needsAsyncBookkeepingJoinForKvReservation).
+                next_kv_cache_block_id        = kv_cache_block_id;
+                next_kv_cache_kernel_block_id = kv_cache_kernel_block_id;
+            }
+        }
     }
 
     // 4. Assign per-stream views (narrow is metadata-only, no kernel launch)

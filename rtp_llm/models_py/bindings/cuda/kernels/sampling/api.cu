@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <tuple>
 
 #include "flashinfer/air_top_p.cuh"
@@ -298,6 +300,264 @@ void top_k_top_p_sampling_from_probs(torch::Tensor                probs,
     check_cuda_status(status, "TopKTopPSamplingFromProb");
 }
 
+namespace {
+
+// Zero-atomic-contention 1-CTA-per-row Top-P renormalization kernel for PPU/M890P.
+// AirTopPRenormRadixKernel suffers severe shared-memory atomicAdd contention on
+// M890P because ~99.5% of vocabulary probabilities (< 1e-5) collide in a few
+// exponent radix buckets (2.4-4.2 ms for [384, 129280]).
+// Because sum(probs) == 1, mathematically at most 4096 tokens can have p > 1/4096.
+// Pass 1 collects only p > 1/4096 into 16 KB shared memory using float4 loads;
+// if sum(p > 1/4096) >= top_p (99.9%+ of LLM rows), exact ternary pivot search
+// finishes inside shared memory (< 3 us, zero HBM reads); otherwise it falls back
+// in-kernel to exact vectorized HBM ternary search. Pass 2 writes renormed probs
+// with float4 stores. Zero workspace allocation, zero global atomics.
+struct FastTopPMinOp {
+    __device__ __forceinline__ float operator()(float a, float b) const {
+        return fminf(a, b);
+    }
+};
+struct FastTopPMaxOp {
+    __device__ __forceinline__ float operator()(float a, float b) const {
+        return fmaxf(a, b);
+    }
+};
+
+template<uint32_t BLOCK_THREADS>
+__global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
+                                         float* __restrict__ renormed_prob,
+                                         const float* __restrict__ top_p_arr,
+                                         float    top_p_val,
+                                         uint32_t d) {
+    constexpr uint32_t kMaxSmemCand = 4096;
+    constexpr float    kCutoff      = 2.44140625e-4f;  // 1 / 4096
+
+    const uint32_t row_idx = blockIdx.x;
+    const uint32_t tx      = threadIdx.x;
+    const float    p       = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
+    const float*   row_in  = probs + static_cast<int64_t>(row_idx) * d;
+    float*         row_out = renormed_prob + static_cast<int64_t>(row_idx) * d;
+
+    using BlockReduce = cub::BlockReduce<float, BLOCK_THREADS>;
+
+    __shared__ typename BlockReduce::TempStorage reduce_smem;
+    __shared__ float                             s_vals[kMaxSmemCand];
+    __shared__ uint32_t                          s_cnt;
+    __shared__ float                             s_bcast[4];
+
+    const bool aligned_vec4 = (reinterpret_cast<uintptr_t>(row_in) % 16 == 0)
+                              && (reinterpret_cast<uintptr_t>(row_out) % 16 == 0) && ((d & 3u) == 0);
+    const uint32_t d4 = d >> 2;
+
+    if (p >= 1.0f) {
+        float thread_sum = 0.0f;
+        if (aligned_vec4) {
+            const float4* in4 = reinterpret_cast<const float4*>(row_in);
+            for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+                float4 v = in4[i];
+                thread_sum += v.x + v.y + v.z + v.w;
+            }
+        } else {
+            for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+                thread_sum += row_in[i];
+            }
+        }
+        float row_sum = BlockReduce(reduce_smem).Sum(thread_sum);
+        if (tx == 0) {
+            s_bcast[0] = (row_sum <= 1e-8f) ? 1.0f : (1.0f / row_sum);
+        }
+        __syncthreads();
+        const float normalizer = s_bcast[0];
+        if (aligned_vec4) {
+            const float4* in4  = reinterpret_cast<const float4*>(row_in);
+            float4*       out4 = reinterpret_cast<float4*>(row_out);
+            for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+                float4 v = in4[i];
+                v.x *= normalizer;
+                v.y *= normalizer;
+                v.z *= normalizer;
+                v.w *= normalizer;
+                out4[i] = v;
+            }
+        } else {
+            for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+                row_out[i] = row_in[i] * normalizer;
+            }
+        }
+        return;
+    }
+
+    if (tx == 0) {
+        s_cnt = 0;
+    }
+    __syncthreads();
+
+    float thread_max    = 0.0f;
+    float thread_sum_gt = 0.0f;
+    if (aligned_vec4) {
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+            float4 v = in4[i];
+            thread_max = fmaxf(thread_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+            if (v.x > kCutoff) {
+                thread_sum_gt += v.x;
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxSmemCand) s_vals[pos] = v.x;
+            }
+            if (v.y > kCutoff) {
+                thread_sum_gt += v.y;
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxSmemCand) s_vals[pos] = v.y;
+            }
+            if (v.z > kCutoff) {
+                thread_sum_gt += v.z;
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxSmemCand) s_vals[pos] = v.z;
+            }
+            if (v.w > kCutoff) {
+                thread_sum_gt += v.w;
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxSmemCand) s_vals[pos] = v.w;
+            }
+        }
+    } else {
+        for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+            float v    = row_in[i];
+            thread_max = fmaxf(thread_max, v);
+            if (v > kCutoff) {
+                thread_sum_gt += v;
+                uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxSmemCand) s_vals[pos] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    float max_val = BlockReduce(reduce_smem).Reduce(thread_max, FastTopPMaxOp{});
+    __syncthreads();
+    float sum_gt = BlockReduce(reduce_smem).Sum(thread_sum_gt);
+    if (tx == 0) {
+        s_bcast[0] = max_val;
+        s_bcast[1] = sum_gt;
+    }
+    __syncthreads();
+    max_val              = s_bcast[0];
+    sum_gt               = s_bcast[1];
+    const uint32_t cnt   = s_cnt;
+    const bool use_smem  = (cnt > 0 && cnt <= kMaxSmemCand && sum_gt >= p);
+
+    float low     = use_smem ? kCutoff : 0.0f;
+    float high    = max_val;
+    float sum_low = use_smem ? sum_gt : 1.0f;
+    float min_gt_low, max_le_high;
+
+    int iter = 0;
+    do {
+        const float pivot_0 = __fdiv_rn(__fadd_rn(high, __fmul_rn(2.0f, low)), 3.0f);
+        const float pivot_1 = __fdiv_rn(__fadd_rn(__fmul_rn(2.0f, high), low), 3.0f);
+
+        float t_agg0 = 0.0f;
+        float t_agg1 = 0.0f;
+        min_gt_low   = high;
+        max_le_high  = low;
+
+        if (use_smem) {
+            for (uint32_t i = tx; i < cnt; i += BLOCK_THREADS) {
+                float v = s_vals[i];
+                if (v > pivot_0) t_agg0 += v;
+                if (v > pivot_1) t_agg1 += v;
+                if (v > low) min_gt_low = fminf(min_gt_low, v);
+                if (v <= high) max_le_high = fmaxf(max_le_high, v);
+            }
+        } else if (aligned_vec4) {
+            const float4* in4 = reinterpret_cast<const float4*>(row_in);
+            for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+                float4 v = in4[i];
+                float  a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (a[j] > pivot_0) t_agg0 += a[j];
+                    if (a[j] > pivot_1) t_agg1 += a[j];
+                    if (a[j] > low) min_gt_low = fminf(min_gt_low, a[j]);
+                    if (a[j] <= high) max_le_high = fmaxf(max_le_high, a[j]);
+                }
+            }
+        } else {
+            for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+                float v = row_in[i];
+                if (v > pivot_0) t_agg0 += v;
+                if (v > pivot_1) t_agg1 += v;
+                if (v > low) min_gt_low = fminf(min_gt_low, v);
+                if (v <= high) max_le_high = fmaxf(max_le_high, v);
+            }
+        }
+
+        float agg0 = BlockReduce(reduce_smem).Sum(t_agg0);
+        __syncthreads();
+        float agg1 = BlockReduce(reduce_smem).Sum(t_agg1);
+        __syncthreads();
+        min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
+        __syncthreads();
+        max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
+        if (tx == 0) {
+            s_bcast[0] = agg0;
+            s_bcast[1] = agg1;
+            s_bcast[2] = min_gt_low;
+            s_bcast[3] = max_le_high;
+        }
+        __syncthreads();
+        agg0        = s_bcast[0];
+        agg1        = s_bcast[1];
+        min_gt_low  = s_bcast[2];
+        max_le_high = s_bcast[3];
+
+        if (agg1 >= p) {
+            low     = pivot_1;
+            sum_low = agg1;
+        } else if (agg0 >= p) {
+            low     = pivot_0;
+            high    = fminf(pivot_1, max_le_high);
+            sum_low = agg0;
+        } else {
+            high = fminf(pivot_0, max_le_high);
+        }
+        ++iter;
+    } while (min_gt_low != max_le_high && iter < 64);
+
+    const float normalizer = 1.0f / fmaxf(sum_low, 1e-8f);
+    if (aligned_vec4) {
+        const float4* in4  = reinterpret_cast<const float4*>(row_in);
+        float4*       out4 = reinterpret_cast<float4*>(row_out);
+        for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+            float4 v = in4[i];
+            v.x      = (v.x > low) ? (v.x * normalizer) : 0.0f;
+            v.y      = (v.y > low) ? (v.y * normalizer) : 0.0f;
+            v.z      = (v.z > low) ? (v.z * normalizer) : 0.0f;
+            v.w      = (v.w > low) ? (v.w * normalizer) : 0.0f;
+            out4[i]  = v;
+        }
+    } else {
+        for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+            float v    = row_in[i];
+            row_out[i] = (v > low) ? (v * normalizer) : 0.0f;
+        }
+    }
+}
+
+bool fastTopPRenormEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("DSV4_PPU_FAST_TOPP_RENORM");
+#if defined(USE_PPU) && USE_PPU
+        return !(env != nullptr && std::string(env) == "0");
+#else
+        return env != nullptr && std::string(env) == "1";
+#endif
+    }();
+    return enabled;
+}
+
+}  // namespace
+
 void top_p_renorm_probs(torch::Tensor                probs,
                         torch::Tensor                renorm_probs,
                         std::optional<torch::Tensor> maybe_top_p_arr,
@@ -312,6 +572,16 @@ void top_p_renorm_probs(torch::Tensor                probs,
     auto   top_p     = prepare_optional_param(maybe_top_p_arr, batch_size, probs.device(), at::kFloat, "top_p");
     auto   stream    = resolve_stream(cuda_stream);
     float* top_p_ptr = top_p.defined() ? static_cast<float*>(top_p.data_ptr()) : nullptr;
+
+    if (fastTopPRenormEnabled() && batch_size > 0 && vocab_size > 0) {
+        FastTopPRenormProbKernel<256><<<batch_size, 256, 0, stream>>>(static_cast<const float*>(probs.data_ptr()),
+                                                                      static_cast<float*>(renorm_probs.data_ptr()),
+                                                                      top_p_ptr,
+                                                                      static_cast<float>(top_p_val),
+                                                                      vocab_size);
+        check_cuda_status(cudaGetLastError(), "FastTopPRenormProb");
+        return;
+    }
 
     cudaError_t status = cudaSuccess;
     if (vocab_size < flashinfer::sampling::air_top_p::NUM_BUCKETS) {

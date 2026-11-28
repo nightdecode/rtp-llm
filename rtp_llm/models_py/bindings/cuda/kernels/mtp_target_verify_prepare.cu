@@ -248,6 +248,99 @@ void invokeMtpDispatchStatePrepare(const torch::Tensor& accept_len,
                                                                         static_cast<int32_t>(batch_size));
 }
 
+__global__ void dsparkRoundHeadGatherKernel(const int64_t* __restrict__ accept_tokens_ptrs,
+                                            const int64_t* __restrict__ accept_len_ptrs,
+                                            const int64_t* __restrict__ next_seq_len_ptrs,
+                                            const int32_t* __restrict__ fallback_anchors,
+                                            const int32_t* __restrict__ fallback_ends,
+                                            int32_t* __restrict__ out_anchors,
+                                            int32_t* __restrict__ out_ends,
+                                            int32_t batch_size) {
+    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= batch_size) {
+        return;
+    }
+    const int64_t tok_ptr = accept_tokens_ptrs[i];
+    const int64_t len_ptr = accept_len_ptrs[i];
+    if (tok_ptr != 0 && len_ptr != 0) {
+        const int32_t al = *reinterpret_cast<const int32_t*>(len_ptr);
+        out_anchors[i]   = reinterpret_cast<const int32_t*>(tok_ptr)[al - 1];
+    } else {
+        out_anchors[i] = fallback_anchors[i];
+    }
+    const int64_t seq_ptr = next_seq_len_ptrs[i];
+    if (seq_ptr != 0) {
+        out_ends[i] = (*reinterpret_cast<const int32_t*>(seq_ptr)) - 1;
+    } else {
+        out_ends[i] = fallback_ends[i];
+    }
+}
+
+void invokeDSparkRoundHeadGather(const torch::Tensor& accept_tokens_ptrs,
+                                 const torch::Tensor& accept_len_ptrs,
+                                 const torch::Tensor& next_seq_len_ptrs,
+                                 const torch::Tensor& fallback_anchors,
+                                 const torch::Tensor& fallback_ends,
+                                 torch::Tensor&       out_anchors,
+                                 torch::Tensor&       out_ends,
+                                 int64_t              batch_size,
+                                 cudaStream_t         stream) {
+    if (batch_size <= 0) {
+        return;
+    }
+    checkCudaI32Vector(fallback_anchors, "fallback_anchors", batch_size);
+    checkCudaI32Vector(fallback_ends, "fallback_ends", batch_size);
+    checkCudaI32Vector(out_anchors, "out_anchors", batch_size);
+    checkCudaI32Vector(out_ends, "out_ends", batch_size);
+    constexpr int block_size = 256;
+    const int     grid_size  = static_cast<int>((batch_size + block_size - 1) / block_size);
+    dsparkRoundHeadGatherKernel<<<grid_size, block_size, 0, stream>>>(accept_tokens_ptrs.data_ptr<int64_t>(),
+                                                                      accept_len_ptrs.data_ptr<int64_t>(),
+                                                                      next_seq_len_ptrs.data_ptr<int64_t>(),
+                                                                      fallback_anchors.data_ptr<int32_t>(),
+                                                                      fallback_ends.data_ptr<int32_t>(),
+                                                                      out_anchors.data_ptr<int32_t>(),
+                                                                      out_ends.data_ptr<int32_t>(),
+                                                                      static_cast<int32_t>(batch_size));
+}
+
+__global__ void dsparkPositionBasesGatherKernel(const int64_t* __restrict__ pos_ptrs,
+                                                const int32_t* __restrict__ fallback_pos,
+                                                int32_t* __restrict__ out_pos,
+                                                int32_t batch_size,
+                                                int32_t factor) {
+    const int32_t idx   = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t total = batch_size * factor;
+    if (idx >= total) {
+        return;
+    }
+    const int32_t b   = idx / factor;
+    const int32_t f   = idx - b * factor;
+    const int64_t ptr = pos_ptrs[b];
+    out_pos[idx]      = (ptr != 0) ? reinterpret_cast<const int32_t*>(ptr)[f] : fallback_pos[idx];
+}
+
+void invokeDSparkPositionBasesGather(const torch::Tensor& pos_ptrs,
+                                     const torch::Tensor& fallback_pos,
+                                     torch::Tensor&       out_pos,
+                                     int64_t              batch_size,
+                                     int64_t              position_factor,
+                                     cudaStream_t         stream) {
+    const int64_t total = batch_size * position_factor;
+    if (total <= 0) {
+        return;
+    }
+    checkCudaI32Vector(fallback_pos, "fallback_pos", total);
+    checkCudaI32Vector(out_pos, "out_pos", total);
+    constexpr int block_size = 256;
+    const int     grid_size  = static_cast<int>((total + block_size - 1) / block_size);
+    dsparkPositionBasesGatherKernel<<<grid_size, block_size, 0, stream>>>(pos_ptrs.data_ptr<int64_t>(),
+                                                                          fallback_pos.data_ptr<int32_t>(),
+                                                                          out_pos.data_ptr<int32_t>(),
+                                                                          static_cast<int32_t>(batch_size),
+                                                                          static_cast<int32_t>(position_factor));
+}
+
 template<typename scalar_t>
 __global__ void mtpRowLogSoftmaxStatsKernel(const scalar_t* __restrict__ logits,
                                             float* __restrict__ row_max_output,

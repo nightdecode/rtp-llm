@@ -293,3 +293,311 @@ def dspark_markov_greedy_chain(
         cols.append(mapped)
         prev = mapped if mapped.dtype == torch.int64 else mapped.to(torch.int64)
     return torch.stack(cols, dim=1).to(torch.int32).contiguous()
+
+
+@triton.jit
+def _dspark_markov_mm_add_div_stats_stage1(
+    prev_tokens_ptr,
+    w1_ptr,
+    w2_ptr,
+    prop_ptr,
+    inv_temp_ptr,
+    out_ptr,
+    part_max_ptr,
+    part_sum_ptr,
+    V_size,
+    stride_w1_v,
+    stride_w2_v,
+    stride_prop_b,
+    stride_out_b,
+    stride_part_b,
+    B: tl.constexpr,
+    M_PAD: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    K_DIM: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < V_size
+
+    offs_m = tl.arange(0, M_PAD)
+    mask_m = offs_m < B
+    tok = tl.load(prev_tokens_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+    inv_t = tl.load(inv_temp_ptr + offs_m, mask=mask_m, other=1.0)
+
+    acc = tl.zeros((M_PAD, BLOCK_N), dtype=tl.float32)
+    for k0 in tl.static_range(0, K_DIM, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        a = tl.load(
+            w1_ptr + tok[:, None] * stride_w1_v + offs_k[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        b_nk = tl.load(
+            w2_ptr + offs_n[:, None] * stride_w2_v + offs_k[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(b_nk), acc)
+
+    prop = tl.load(
+        prop_ptr + offs_m[:, None] * stride_prop_b + offs_n[None, :],
+        mask=mask_m[:, None] & mask_n[None, :],
+        other=0.0,
+    )
+    scaled = (acc + prop) * inv_t[:, None]
+    tl.store(
+        out_ptr + offs_m[:, None] * stride_out_b + offs_n[None, :],
+        scaled,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+    masked = tl.where(mask_n[None, :], scaled, -float("inf"))
+    bmax = tl.max(masked, axis=1)
+    bsum = tl.sum(tl.where(mask_n[None, :], tl.exp(masked - bmax[:, None]), 0.0), axis=1)
+    tl.store(part_max_ptr + offs_m * stride_part_b + pid_n, bmax, mask=mask_m)
+    tl.store(part_sum_ptr + offs_m * stride_part_b + pid_n, bsum, mask=mask_m)
+
+
+@triton.jit
+def _dspark_markov_row_lse_stage2(
+    part_max_ptr,
+    part_sum_ptr,
+    row_max_ptr,
+    row_inv_sum_ptr,
+    num_blocks,
+    stride_part_b,
+    BLOCK_P: tl.constexpr,
+):
+    b = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_P)
+    mask = offs < num_blocks
+    m = tl.load(part_max_ptr + b * stride_part_b + offs, mask=mask, other=-float("inf"))
+    s = tl.load(part_sum_ptr + b * stride_part_b + offs, mask=mask, other=0.0)
+    rmax = tl.max(m, axis=0)
+    rsum = tl.sum(tl.where(mask, s * tl.exp(m - rmax), 0.0), axis=0)
+    tl.store(row_max_ptr + b, rmax)
+    tl.store(row_inv_sum_ptr + b, 1.0 / tl.maximum(rsum, 1.0e-30))
+
+
+@triton.jit
+def _dspark_markov_softmax_chunk_cdf(
+    buf_ptr,
+    row_max_ptr,
+    row_inv_sum_ptr,
+    chunk_sum_ptr,
+    V_size,
+    stride_buf_b,
+    stride_chunk_b,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0)
+    cid = tl.program_id(1)
+    offs = cid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs < V_size
+    rmax = tl.load(row_max_ptr + b)
+    rinv = tl.load(row_inv_sum_ptr + b)
+    x = tl.load(buf_ptr + b * stride_buf_b + offs, mask=mask, other=-float("inf"))
+    p = tl.where(mask, tl.exp(x - rmax) * rinv, 0.0)
+    tl.store(buf_ptr + b * stride_buf_b + offs, p, mask=mask)
+    tl.store(chunk_sum_ptr + b * stride_chunk_b + cid, tl.sum(p, axis=0))
+
+
+@triton.jit
+def _dspark_markov_sample_from_chunks(
+    probs_ptr,
+    chunk_sum_ptr,
+    u_ptr,
+    out_tok_ptr,
+    V_size,
+    num_chunks,
+    stride_buf_b,
+    stride_chunk_b,
+    BLOCK_NC: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0)
+    u = tl.load(u_ptr + b)
+    c_offs = tl.arange(0, BLOCK_NC)
+    c_mask = c_offs < num_chunks
+    csums = tl.load(chunk_sum_ptr + b * stride_chunk_b + c_offs, mask=c_mask, other=0.0)
+    ccdf = tl.cumsum(csums, axis=0)
+    win_c = tl.sum((c_mask & (ccdf < u)).to(tl.int32), axis=0)
+    win_c = tl.minimum(win_c, num_chunks - 1)
+    prev_cdf = tl.sum(tl.where(c_offs < win_c, csums, 0.0), axis=0)
+    rem = tl.maximum(u - prev_cdf, 0.0)
+
+    e_offs = win_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    e_mask = e_offs < V_size
+    p = tl.load(probs_ptr + b * stride_buf_b + e_offs, mask=e_mask, other=0.0)
+    pcdf = tl.cumsum(p, axis=0)
+    rel = tl.sum((e_mask & (pcdf < rem)).to(tl.int32), axis=0)
+    tok = tl.minimum(win_c * BLOCK_C + rel, V_size - 1)
+    tl.store(out_tok_ptr + b, tok.to(tl.int64))
+
+
+_STOCH_SCRATCH = {}
+_STOCH_CHUNK = 1024
+
+
+def _get_stoch_buffers(device, batch, num_blocks, num_chunks):
+    key = (device, batch, num_blocks, num_chunks)
+    entry = _STOCH_SCRATCH.get(key)
+    if entry is not None:
+        return entry
+    bufs = (
+        torch.empty((batch, num_blocks), device=device, dtype=torch.float32),
+        torch.empty((batch, num_blocks), device=device, dtype=torch.float32),
+        torch.empty((batch,), device=device, dtype=torch.float32),
+        torch.empty((batch,), device=device, dtype=torch.float32),
+        torch.empty((batch, num_chunks), device=device, dtype=torch.float32),
+    )
+    if not torch.cuda.is_current_stream_capturing():
+        _STOCH_SCRATCH[key] = bufs
+    return bufs
+
+
+def dspark_markov_stochastic_chain(
+    base_logits: torch.Tensor,
+    anchors: torch.Tensor,
+    temperature: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    draft_vocab_size: int,
+    propose_step: int,
+    d2t_map: Optional[torch.Tensor] = None,
+):
+    """Fused Tensor-Cell stochastic DSpARK Markov chain returning (tokens [B,gamma] int32, probs [B,gamma,V] fp32)."""
+    if propose_step <= 0 or draft_vocab_size <= 0:
+        return None
+    if (
+        not base_logits.is_cuda
+        or not anchors.is_cuda
+        or not temperature.is_cuda
+        or not markov_w1.is_cuda
+        or not markov_w2.is_cuda
+        or not _is_m890p_device(base_logits.device)
+    ):
+        return None
+    batch = int(anchors.numel())
+    if (
+        batch <= 0
+        or batch > 64
+        or base_logits.ndim != 2
+        or temperature.ndim != 1
+        or temperature.numel() != batch
+        or temperature.dtype != torch.float32
+        or markov_w1.ndim != 2
+        or markov_w2.ndim != 2
+        or base_logits.dtype != torch.float32
+        or markov_w1.dtype != torch.bfloat16
+        or markov_w2.dtype != torch.bfloat16
+        or base_logits.shape[0] != batch * propose_step
+        or base_logits.shape[1] < draft_vocab_size
+        or markov_w2.shape[0] != draft_vocab_size
+        or markov_w1.shape[1] != markov_w2.shape[1]
+        or markov_w2.shape[1] <= 0
+        or markov_w2.shape[1] % _BLOCK_K != 0
+        or base_logits.stride(1) != 1
+        or markov_w1.stride(1) != 1
+        or markov_w2.stride(1) != 1
+    ):
+        return None
+    if d2t_map is not None and (not d2t_map.is_cuda or d2t_map.ndim != 1):
+        return None
+
+    device = base_logits.device
+    vocab = int(draft_vocab_size)
+    rank = int(markov_w2.shape[1])
+    m_pad = max(16, triton.next_power_of_2(batch))
+    num_blocks = triton.cdiv(vocab, _BLOCK_N)
+    block_p = triton.next_power_of_2(num_blocks)
+    num_chunks = triton.cdiv(vocab, _STOCH_CHUNK)
+    block_nc = max(16, triton.next_power_of_2(num_chunks))
+
+    part_max, part_sum, row_max, row_inv_sum, chunk_sum = _get_stoch_buffers(
+        device, batch, num_blocks, num_chunks
+    )
+    all_probs = torch.empty((batch, propose_step, vocab), device=device, dtype=torch.float32)
+    proposal_logits = base_logits.narrow(1, 0, vocab).view(batch, propose_step, vocab)
+    inv_temp = torch.reciprocal(temperature).contiguous()
+    u_all = torch.rand((propose_step, batch), device=device, dtype=torch.float32)
+    step_tokens = torch.empty((propose_step, batch), device=device, dtype=torch.int64)
+
+    prev = anchors.reshape(batch)
+    if prev.dtype != torch.int64:
+        prev = prev.to(torch.int64)
+
+    cols = [] if d2t_map is not None else None
+    for step in range(propose_step):
+        prop_step = proposal_logits.select(1, step)
+        out_step = all_probs.select(1, step)
+        _dspark_markov_mm_add_div_stats_stage1[(num_blocks,)](
+            prev,
+            markov_w1,
+            markov_w2,
+            prop_step,
+            inv_temp,
+            out_step,
+            part_max,
+            part_sum,
+            vocab,
+            markov_w1.stride(0),
+            markov_w2.stride(0),
+            prop_step.stride(0),
+            out_step.stride(0),
+            part_max.stride(0),
+            B=batch,
+            M_PAD=m_pad,
+            BLOCK_N=_BLOCK_N,
+            BLOCK_K=_BLOCK_K,
+            K_DIM=rank,
+            num_warps=4,
+            num_stages=3,
+        )
+        _dspark_markov_row_lse_stage2[(batch,)](
+            part_max,
+            part_sum,
+            row_max,
+            row_inv_sum,
+            num_blocks,
+            part_max.stride(0),
+            BLOCK_P=block_p,
+            num_warps=4,
+        )
+        _dspark_markov_softmax_chunk_cdf[(batch, num_chunks)](
+            out_step,
+            row_max,
+            row_inv_sum,
+            chunk_sum,
+            vocab,
+            out_step.stride(0),
+            chunk_sum.stride(0),
+            BLOCK_C=_STOCH_CHUNK,
+            num_warps=4,
+        )
+        _dspark_markov_sample_from_chunks[(batch,)](
+            out_step,
+            chunk_sum,
+            u_all[step],
+            step_tokens[step],
+            vocab,
+            num_chunks,
+            out_step.stride(0),
+            chunk_sum.stride(0),
+            BLOCK_NC=block_nc,
+            BLOCK_C=_STOCH_CHUNK,
+            num_warps=4,
+        )
+        if d2t_map is not None:
+            mapped = d2t_map.index_select(0, step_tokens[step])
+            cols.append(mapped)
+            prev = mapped if mapped.dtype == torch.int64 else mapped.to(torch.int64)
+        else:
+            prev = step_tokens[step]
+
+    if cols is not None:
+        tokens_out = torch.stack(cols, dim=1).to(torch.int32).contiguous()
+    else:
+        tokens_out = step_tokens.transpose(0, 1).to(torch.int32).contiguous()
+    return tokens_out, all_probs

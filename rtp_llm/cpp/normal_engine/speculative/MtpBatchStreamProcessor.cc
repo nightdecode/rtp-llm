@@ -8,6 +8,10 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#if USING_CUDA
+#include <ATen/cuda/CUDAContext.h>
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -561,12 +565,111 @@ torch::Tensor dsparkNewestToken(const GenerateStreamPtr& stream, const GenerateS
         .to(torch::kInt32);
 }
 
+bool fastDSparkStateGatherEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("DSV4_PPU_FAST_DSPARK_STATE");
+        return !(env != nullptr && std::string(env) == "0");
+    }();
+    return enabled;
+}
+
 // Round-head per-stream state: the anchor (newest committed token) and the
 // committed end (committed length - 1). The propose and verify builders read
 // exactly the same stream state, so both consume this one derivation.
 std::pair<torch::Tensor, torch::Tensor>
 dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& model_input, TensorHolder& host_holder) {
-    const int64_t              batch_size = static_cast<int64_t>(stream_groups.size());
+    const int64_t batch_size = static_cast<int64_t>(stream_groups.size());
+#if USING_CUDA
+    if (fastDSparkStateGatherEnabled() && batch_size > 0 && torch::cuda::is_available()) {
+        // Fast batched path: stage all per-stream device pointers and CPU
+        // fallbacks once into pinned memory and run a single 1-block CUDA kernel
+        // instead of O(batch_size) serial eager index_select/sub/cat launches.
+        bool can_batch = true;
+        auto pin_i64   = torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true);
+        auto pin_i32   = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+        auto ptrs_h    = torch::empty({3, batch_size}, pin_i64);
+        auto fall_h    = torch::empty({2, batch_size}, pin_i32);
+        auto* tok_ptrs = ptrs_h.data_ptr<int64_t>();
+        auto* len_ptrs = tok_ptrs + batch_size;
+        auto* seq_ptrs = len_ptrs + batch_size;
+        auto* fall_anc = fall_h.data_ptr<int32_t>();
+        auto* fall_end = fall_anc + batch_size;
+
+        const bool    host_seq_cpu_i32 = model_input.sequence_lengths.defined()
+                                         && !model_input.sequence_lengths.is_cuda()
+                                         && model_input.sequence_lengths.scalar_type() == torch::kInt32
+                                         && model_input.sequence_lengths.is_contiguous()
+                                         && model_input.sequence_lengths.numel() >= batch_size;
+        const auto*   host_seq_ptr     = host_seq_cpu_i32 ? model_input.sequence_lengths.data_ptr<int32_t>() : nullptr;
+        int64_t       idx              = 0;
+        for (const auto& stream : stream_groups.allStreams()) {
+            const auto  state         = stream->getMtpAsyncDeviceState();
+            const auto& accept_tokens = state.accept_tokens_gpu;
+            const auto& accept_len    = state.accept_len_gpu;
+            if (accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined() && accept_len.is_cuda()) {
+                if (accept_tokens.scalar_type() != torch::kInt32 || !accept_tokens.is_contiguous()
+                    || accept_len.scalar_type() != torch::kInt32 || !accept_len.is_contiguous()) {
+                    can_batch = false;
+                    break;
+                }
+                host_holder.hold(accept_tokens);
+                host_holder.hold(accept_len);
+                tok_ptrs[idx] = reinterpret_cast<int64_t>(accept_tokens.data_ptr<int32_t>());
+                len_ptrs[idx] = reinterpret_cast<int64_t>(accept_len.data_ptr<int32_t>());
+                fall_anc[idx] = 0;
+            } else {
+                tok_ptrs[idx] = 0;
+                len_ptrs[idx] = 0;
+                if (stream->isFakeStream()) {
+                    fall_anc[idx] = 0;
+                } else {
+                    const auto complete = stream->completeTokenIds();
+                    if (complete.is_cuda() || complete.scalar_type() != torch::kInt32) {
+                        can_batch = false;
+                        break;
+                    }
+                    fall_anc[idx] = complete.data_ptr<int32_t>()[static_cast<int64_t>(stream->seqLength()) - 1];
+                }
+            }
+
+            const auto& next_seq_len = state.next_seq_len_gpu;
+            if (next_seq_len.defined() && next_seq_len.is_cuda()) {
+                if (next_seq_len.scalar_type() != torch::kInt32 || !next_seq_len.is_contiguous()) {
+                    can_batch = false;
+                    break;
+                }
+                host_holder.hold(next_seq_len);
+                seq_ptrs[idx] = reinterpret_cast<int64_t>(next_seq_len.data_ptr<int32_t>());
+                fall_end[idx] = 0;
+            } else if (host_seq_ptr != nullptr) {
+                seq_ptrs[idx] = 0;
+                fall_end[idx] = host_seq_ptr[idx];
+            } else {
+                can_batch = false;
+                break;
+            }
+            ++idx;
+        }
+        if (can_batch) {
+            host_holder.hold_host(ptrs_h);
+            host_holder.hold_host(fall_h);
+            auto ptrs_d         = ptrs_h.to(torch::kCUDA, /*non_blocking=*/true);
+            auto fall_d         = fall_h.to(torch::kCUDA, /*non_blocking=*/true);
+            auto anchors_cat    = torch::empty({batch_size}, cudaInt32Options());
+            auto committed_ends = torch::empty({batch_size}, cudaInt32Options());
+            invokeDSparkRoundHeadGather(ptrs_d[0],
+                                        ptrs_d[1],
+                                        ptrs_d[2],
+                                        fall_d[0],
+                                        fall_d[1],
+                                        anchors_cat,
+                                        committed_ends,
+                                        batch_size,
+                                        at::cuda::getCurrentCUDAStream().stream());
+            return {std::move(anchors_cat), std::move(committed_ends)};
+        }
+    }
+#endif
     std::vector<torch::Tensor> anchors;
     std::vector<torch::Tensor> committed_end_parts;
     anchors.reserve(batch_size);
@@ -780,6 +883,45 @@ torch::Tensor MtpBatchStreamProcessor::collectDSparkPositionBases(const StreamGr
         return {};
     }
 
+#if USING_CUDA
+    if (fastDSparkStateGatherEnabled() && torch::cuda::is_available()) {
+        auto  pin_i64  = torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true);
+        auto  pin_i32  = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+        auto  ptrs_h   = torch::empty({batch_size}, pin_i64);
+        auto  fall_h   = torch::zeros({batch_size, position_factor}, pin_i32);
+        auto* ptrs     = ptrs_h.data_ptr<int64_t>();
+        auto* fall     = fall_h.data_ptr<int32_t>();
+        int64_t idx    = 0;
+        bool    ok     = true;
+        for (const auto& stream : stream_groups.allStreams()) {
+            const auto& device_positions = stream->getNextPositionIdsGpu();
+            if (device_positions.defined() && device_positions.is_cuda()
+                && device_positions.scalar_type() == torch::kInt32 && device_positions.numel() == position_factor) {
+                if (!device_positions.is_contiguous()) {
+                    ok = false;
+                    break;
+                }
+                host_holder.hold(device_positions);
+                ptrs[idx] = reinterpret_cast<int64_t>(device_positions.data_ptr<int32_t>());
+            } else {
+                ptrs[idx] = 0;
+                stream->generateNextPositionId(fall + idx * position_factor);
+            }
+            ++idx;
+        }
+        if (ok) {
+            host_holder.hold_host(ptrs_h);
+            host_holder.hold_host(fall_h);
+            auto ptrs_d = ptrs_h.to(torch::kCUDA, /*non_blocking=*/true);
+            auto fall_d = fall_h.to(torch::kCUDA, /*non_blocking=*/true);
+            auto out    = torch::empty({batch_size, position_factor}, cudaInt32Options());
+            invokeDSparkPositionBasesGather(
+                ptrs_d, fall_d, out, batch_size, position_factor, at::cuda::getCurrentCUDAStream().stream());
+            return out;
+        }
+    }
+#endif
+
     std::vector<torch::Tensor> base_positions;
     base_positions.reserve(batch_size);
     for (const auto& stream : stream_groups.allStreams()) {
@@ -953,6 +1095,28 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     if (buckets.empty()) {
         return;
     }
+
+    // Fast path: every row in a pure-decode batch carries a same-width device
+    // snapshot in row order. Skip moving the unused host table to CUDA and
+    // avoid pageable row_indices H2D syncs.
+    if (buckets.size() == 1 && stream_groups.totalContextBatchSize() == 0) {
+        const auto& bucket = buckets.begin()->second;
+        if (static_cast<int64_t>(bucket.rows.size()) == row) {
+            bool in_order = true;
+            for (int64_t i = 0; i < row; ++i) {
+                if (bucket.rows[i] != i) {
+                    in_order = false;
+                    break;
+                }
+            }
+            if (in_order) {
+                model_input.kv_cache_block_id        = torch::cat(bucket.physical_tables, 1).contiguous();
+                model_input.kv_cache_kernel_block_id = torch::cat(bucket.kernel_tables, 1).contiguous();
+                return;
+            }
+        }
+    }
+
     // Generic gathering produces pinned host tables. Move the complete mixed
     // batch once, preserving freshly admitted host rows, then replace only the
     // steady rows with their device snapshots. TensorHolder keeps the pinned
@@ -968,22 +1132,27 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
         "MTP cache snapshot overlay requires physical and kernel CUDA int32 destinations "
         "[group,batch,blocks]");
 
-    auto overlay =
-        [](torch::Tensor& destination, const std::vector<torch::Tensor>& sources, const std::vector<int64_t>& rows) {
-            auto source = torch::cat(sources, 1);
-            RTP_LLM_CHECK_WITH_INFO(source.size(0) == destination.size(0),
-                                    "MTP cache snapshot group mismatch: source=%ld destination=%ld",
-                                    source.size(0),
-                                    destination.size(0));
-            RTP_LLM_CHECK_WITH_INFO(source.size(2) <= destination.size(2),
-                                    "MTP cache snapshot exceeds destination width: source=%ld destination=%ld",
-                                    source.size(2),
-                                    destination.size(2));
-            const int64_t copy_width  = source.size(2);
-            auto          row_indices = torch::tensor(rows, torch::TensorOptions().dtype(torch::kInt64))
-                                   .to(destination.device(), /*non_blocking=*/true);
-            destination.narrow(2, 0, copy_width).index_copy_(1, row_indices, source);
-        };
+    auto overlay = [&host_holder](torch::Tensor&                    destination,
+                                  const std::vector<torch::Tensor>& sources,
+                                  const std::vector<int64_t>&       rows) {
+        auto source = torch::cat(sources, 1);
+        RTP_LLM_CHECK_WITH_INFO(source.size(0) == destination.size(0),
+                                "MTP cache snapshot group mismatch: source=%ld destination=%ld",
+                                source.size(0),
+                                destination.size(0));
+        RTP_LLM_CHECK_WITH_INFO(source.size(2) <= destination.size(2),
+                                "MTP cache snapshot exceeds destination width: source=%ld destination=%ld",
+                                source.size(2),
+                                destination.size(2));
+        const int64_t copy_width = source.size(2);
+        auto          row_indices_h =
+            torch::empty({static_cast<int64_t>(rows.size())},
+                         torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+        std::memcpy(row_indices_h.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
+        host_holder.hold_host(row_indices_h);
+        auto row_indices = row_indices_h.to(destination.device(), /*non_blocking=*/true);
+        destination.narrow(2, 0, copy_width).index_copy_(1, row_indices, source);
+    };
 
     for (auto& [widths, bucket] : buckets) {
         (void)widths;
@@ -1060,7 +1229,9 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
                             vocab_size_);
     sampler_inputs.vocab_size = vocab_size_;
     if (return_all_probs != ReturnAllProbsMode::NONE) {
-        sampler_inputs.all_probs = torch::zeros({(int64_t)total_batch_size, (int64_t)vocab_size_},
+        // Every element of all_probs is overwritten by the sampler's renorm or
+        // probability copy before rejection sampling reads it.
+        sampler_inputs.all_probs = torch::empty({(int64_t)total_batch_size, (int64_t)vocab_size_},
                                                 torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
         if (return_all_probs == ReturnAllProbsMode::ORIGINAL) {
             sampler_inputs.return_original_all_probs = true;
@@ -1128,7 +1299,14 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.
-    sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();
+    // When width already matches vocab_size_ and no post-sampler logprobs reader
+    // retains model_output.logits, avoid a 198 MB D2D clone per decode step.
+    if (!stream_groups.needReturnLogProbs() && model_output.logits.size(1) == static_cast<int64_t>(vocab_size_)
+        && model_output.logits.is_contiguous()) {
+        sampler_inputs.logits = model_output.logits;
+    } else {
+        sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();
+    }
     if (spec_logits_result.has_active_processor) {
         // The runner uploads packed masks on its own (worker) stream; order this
         // stream's mask application after the uploads, then apply on GPU.

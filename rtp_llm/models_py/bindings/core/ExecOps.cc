@@ -692,10 +692,12 @@ torch::Tensor execRowArgmax(const torch::Tensor& values) {
 namespace {
 #if defined(USE_PPU) && USE_PPU
 std::mutex    g_ppu_pyop_mutex;
-py::function* g_dspark_markov_chain_fn    = nullptr;
-bool          g_dspark_markov_unavailable = false;
-py::function* g_ppu_lm_head_fn            = nullptr;
-bool          g_ppu_lm_head_unavailable   = false;
+py::function* g_dspark_markov_chain_fn           = nullptr;
+bool          g_dspark_markov_unavailable        = false;
+py::function* g_dspark_markov_stoch_chain_fn     = nullptr;
+bool          g_dspark_markov_stoch_unavailable  = false;
+py::function* g_ppu_lm_head_fn                   = nullptr;
+bool          g_ppu_lm_head_unavailable          = false;
 
 std::string asciiLower(const char* s) {
     if (s == nullptr) {
@@ -772,6 +774,76 @@ torch::Tensor execDSparkMarkovGreedyChain(const torch::Tensor& base_logits,
     (void)propose_step;
     (void)d2t_map;
     return torch::Tensor();
+#endif
+}
+
+std::pair<torch::Tensor, torch::Tensor> execDSparkMarkovStochasticChain(const torch::Tensor& base_logits,
+                                                                        const torch::Tensor& anchors,
+                                                                        const torch::Tensor& temperature,
+                                                                        const torch::Tensor& markov_w1,
+                                                                        const torch::Tensor& markov_w2,
+                                                                        int64_t              draft_vocab_size,
+                                                                        int64_t              propose_step,
+                                                                        const torch::Tensor& d2t_map) {
+#if defined(USE_PPU) && USE_PPU
+    const char* env = std::getenv("DSV4_PPU_DSPARK_MARKOV_STOCH_FUSED");
+    if (env != nullptr && std::string(env) == "0") {
+        return {};
+    }
+    if (!Py_IsInitialized() || propose_step <= 0 || draft_vocab_size <= 0) {
+        return {};
+    }
+    const auto batch = anchors.numel();
+    if (batch <= 0 || batch > 64 || !base_logits.is_cuda() || !anchors.is_cuda() || !temperature.is_cuda()
+        || !markov_w1.is_cuda() || !markov_w2.is_cuda() || markov_w1.scalar_type() != torch::kBFloat16
+        || markov_w2.scalar_type() != torch::kBFloat16 || base_logits.scalar_type() != torch::kFloat32
+        || temperature.scalar_type() != torch::kFloat32) {
+        return {};
+    }
+    py::gil_scoped_acquire gil;
+    py::function           fn;
+    {
+        std::lock_guard<std::mutex> lock(g_ppu_pyop_mutex);
+        if (g_dspark_markov_stoch_unavailable) {
+            return {};
+        }
+        if (g_dspark_markov_stoch_chain_fn == nullptr) {
+            try {
+                auto mod = py::module_::import("rtp_llm.models_py.kernels.ppu.speculative.ppu_dspark_markov");
+                g_dspark_markov_stoch_chain_fn =
+                    new py::function(mod.attr("dspark_markov_stochastic_chain").cast<py::function>());
+            } catch (const std::exception& e) {
+                g_dspark_markov_stoch_unavailable = true;
+                RTP_LLM_LOG_WARNING("Failed to load PPU fused stochastic DSpARK Markov chain, falling back to C++: %s",
+                                    e.what());
+                return {};
+            }
+        }
+        fn = *g_dspark_markov_stoch_chain_fn;
+    }
+    py::object result = fn(base_logits,
+                           anchors,
+                           temperature,
+                           markov_w1,
+                           markov_w2,
+                           draft_vocab_size,
+                           propose_step,
+                           d2t_map.defined() ? py::cast(d2t_map) : py::none());
+    if (result.is_none()) {
+        return {};
+    }
+    auto tup = result.cast<py::tuple>();
+    return {tup[0].cast<torch::Tensor>(), tup[1].cast<torch::Tensor>()};
+#else
+    (void)base_logits;
+    (void)anchors;
+    (void)temperature;
+    (void)markov_w1;
+    (void)markov_w2;
+    (void)draft_vocab_size;
+    (void)propose_step;
+    (void)d2t_map;
+    return {};
 #endif
 }
 
