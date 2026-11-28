@@ -694,6 +694,21 @@ namespace {
 std::mutex    g_ppu_pyop_mutex;
 py::function* g_dspark_markov_chain_fn    = nullptr;
 bool          g_dspark_markov_unavailable = false;
+py::function* g_ppu_lm_head_fn            = nullptr;
+bool          g_ppu_lm_head_unavailable   = false;
+
+std::string asciiLower(const char* s) {
+    if (s == nullptr) {
+        return {};
+    }
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
 #endif
 }  // namespace
 
@@ -756,6 +771,67 @@ torch::Tensor execDSparkMarkovGreedyChain(const torch::Tensor& base_logits,
     (void)draft_vocab_size;
     (void)propose_step;
     (void)d2t_map;
+    return torch::Tensor();
+#endif
+}
+
+torch::Tensor execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor& weight) {
+#if defined(USE_PPU) && USE_PPU
+    const char* env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A");
+    if (env != nullptr && std::string(env) == "0") {
+        return torch::Tensor();
+    }
+    if (asciiLower(std::getenv("ROLE_TYPE")) == "prefill") {
+        return torch::Tensor();
+    }
+    if (asciiLower(std::getenv("DSV4_PPU_DEEPGEMM_PACKAGE")).find("exact4") != std::string::npos) {
+        return torch::Tensor();
+    }
+    if (!Py_IsInitialized() || !hidden.is_cuda() || !weight.is_cuda() || hidden.dim() != 2 || weight.dim() != 2
+        || hidden.scalar_type() != torch::kBFloat16 || weight.scalar_type() != torch::kBFloat16
+        || !weight.is_contiguous()) {
+        return torch::Tensor();
+    }
+    int64_t max_m = 256;
+    if (const char* max_m_env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M"); max_m_env != nullptr && *max_m_env) {
+        const auto parsed = std::strtoll(max_m_env, nullptr, 10);
+        if (parsed > 0) {
+            max_m = parsed;
+        }
+    }
+    const auto m = hidden.size(0);
+    const auto k = hidden.size(1);
+    const auto n = weight.size(0);
+    if (m <= 0 || m > max_m || k != weight.size(1) || k < 64 || (k % 64) != 0 || n < 64 || (n % 64) != 0) {
+        return torch::Tensor();
+    }
+    py::gil_scoped_acquire gil;
+    py::function           fn;
+    {
+        std::lock_guard<std::mutex> lock(g_ppu_pyop_mutex);
+        if (g_ppu_lm_head_unavailable) {
+            return torch::Tensor();
+        }
+        if (g_ppu_lm_head_fn == nullptr) {
+            try {
+                auto mod         = py::module_::import("rtp_llm.models_py.kernels.ppu.ppu_lm_head");
+                g_ppu_lm_head_fn = new py::function(mod.attr("bf16_lm_head_route_a").cast<py::function>());
+            } catch (const std::exception& e) {
+                g_ppu_lm_head_unavailable = true;
+                RTP_LLM_LOG_WARNING("Failed to load PPU route_a lm_head, falling back to cuBLAS: %s", e.what());
+                return torch::Tensor();
+            }
+        }
+        fn = *g_ppu_lm_head_fn;
+    }
+    py::object result = fn(hidden, weight);
+    if (result.is_none()) {
+        return torch::Tensor();
+    }
+    return result.cast<torch::Tensor>();
+#else
+    (void)hidden;
+    (void)weight;
     return torch::Tensor();
 #endif
 }

@@ -7,6 +7,8 @@ The GEMM comes from the isolated Route A DeepGEMM extension
 (``deep_gemm_route_a._C``), which already coexists with RTP's ``deep_gemm``.
 """
 
+import os
+
 import triton
 import triton.language as tl
 import torch
@@ -49,9 +51,17 @@ def _swiglu_masked_token_fp8(
 
 # Programs per expert. Each program walks rows ``pid, pid + programs, ...``;
 # decode experts receive ~4-40 rows. One card, 32 experts with 4-20 rows:
-# 4 programs take 14.4 us, 32 take 8.2 us (the engine timeline showed 32 us
-# per layer with 4).
+# 4 programs take 14.4 us, 16 take 10.3 us, 32 take 8.7 us (the engine timeline
+# showed 32 us per layer with 4). Override via DSV4_PPU_SWIGLU_MASKED_PROGRAMS.
 _SWIGLU_PROGRAMS = 32
+
+
+def _default_swiglu_programs() -> int:
+    raw = os.environ.get("DSV4_PPU_SWIGLU_MASKED_PROGRAMS")
+    if not raw:
+        return _SWIGLU_PROGRAMS
+    val = int(raw)
+    return val if val > 0 else _SWIGLU_PROGRAMS
 
 
 @triton.jit
@@ -111,8 +121,10 @@ def quant_masked_token_fp8(x, counts, programs=_SWIGLU_PROGRAMS, out=None):
     return payload, scales
 
 
-def swiglu_masked_token_fp8(gate_up, counts, swiglu_limit=None, programs=_SWIGLU_PROGRAMS, out=None):
+def swiglu_masked_token_fp8(gate_up, counts, swiglu_limit=None, programs=None, out=None):
     """[E, M, 2H] BF16 gate|up -> ([E, M, H] E4M3, [E, M, 1] FP32); valid rows only."""
+    if programs is None:
+        programs = _default_swiglu_programs()
     e, m, two_h = gate_up.shape
     h = two_h // 2
     if out is None:

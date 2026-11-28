@@ -1325,7 +1325,14 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
                         "native LM head requires floating-point weights");
 #if USING_CUDA
             if (kernel.scalar_type() == torch::kBFloat16) {
-                logits = torch_ext::cublas_gemm_bf16_bf16_fp32(hidden.to(torch::kBFloat16), kernel);
+                auto hidden_bf16 = hidden.scalar_type() == torch::kBFloat16 ? hidden : hidden.to(torch::kBFloat16);
+#if defined(USE_PPU) && USE_PPU
+                logits = execPpuBf16LmHead(hidden_bf16, kernel);
+                if (!logits.defined())
+#endif
+                {
+                    logits = torch_ext::cublas_gemm_bf16_bf16_fp32(hidden_bf16, kernel);
+                }
             } else
 #endif
             {
