@@ -306,12 +306,12 @@ def _dspark_markov_mm_add_div_stats_stage1(
     part_max_ptr,
     part_sum_ptr,
     V_size,
+    B_rt,
     stride_w1_v,
     stride_w2_v,
     stride_prop_b,
     stride_out_b,
     stride_part_b,
-    B: tl.constexpr,
     M_PAD: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -322,7 +322,7 @@ def _dspark_markov_mm_add_div_stats_stage1(
     mask_n = offs_n < V_size
 
     offs_m = tl.arange(0, M_PAD)
-    mask_m = offs_m < B
+    mask_m = offs_m < B_rt
     tok = tl.load(prev_tokens_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
     inv_t = tl.load(inv_temp_ptr + offs_m, mask=mask_m, other=1.0)
 
@@ -417,10 +417,12 @@ def _dspark_markov_sample_from_chunks(
     BLOCK_C: tl.constexpr,
 ):
     b = tl.program_id(0)
-    u = tl.load(u_ptr + b)
+    u_raw = tl.load(u_ptr + b)
     c_offs = tl.arange(0, BLOCK_NC)
     c_mask = c_offs < num_chunks
     csums = tl.load(chunk_sum_ptr + b * stride_chunk_b + c_offs, mask=c_mask, other=0.0)
+    total_mass = tl.sum(csums, axis=0)
+    u = tl.minimum(u_raw, 0.99999988) * total_mass
     ccdf = tl.cumsum(csums, axis=0)
     win_c = tl.sum((c_mask & (ccdf < u)).to(tl.int32), axis=0)
     win_c = tl.minimum(win_c, num_chunks - 1)
@@ -542,17 +544,17 @@ def dspark_markov_stochastic_chain(
             part_max,
             part_sum,
             vocab,
+            batch,
             markov_w1.stride(0),
             markov_w2.stride(0),
             prop_step.stride(0),
             out_step.stride(0),
             part_max.stride(0),
-            B=batch,
             M_PAD=m_pad,
             BLOCK_N=_BLOCK_N,
             BLOCK_K=_BLOCK_K,
             K_DIM=rank,
-            num_warps=4,
+            num_warps=8,
             num_stages=3,
         )
         _dspark_markov_row_lse_stage2[(batch,)](

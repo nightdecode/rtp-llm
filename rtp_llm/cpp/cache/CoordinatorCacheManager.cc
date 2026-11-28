@@ -956,10 +956,15 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
             auto&       group              = kv_cache_groups_[static_cast<size_t>(group_id)];
             // reuseEnabledForGroup keeps the group-scoped reuse gating (incl.
             // pd_decode_linear_tail_only) on both of main's allocation paths.
+            const int group_reserve_step =
+                (malloc_info.enable_remove_skipped_blocks && malloc_info.prealloc_reserve_tokens > 0
+                 && config_.group(tag).policy.group_type != CacheGroupType::LINEAR) ?
+                    (reserve_step + malloc_info.prealloc_reserve_tokens) :
+                    reserve_step;
             const bool allocated =
                 malloc_info.enable_remove_skipped_blocks ?
                      group->mallocForDecode(
-                        block_ids, group_seq_len, reuseEnabledForGroup(malloc_info, config_, tag), reserve_step, &filled_positions) :
+                        block_ids, group_seq_len, reuseEnabledForGroup(malloc_info, config_, tag), group_reserve_step, &filled_positions) :
                      group->malloc(block_ids,
                                   group_seq_len,
                                   reuseEnabledForGroup(malloc_info, config_, tag),
@@ -1006,8 +1011,13 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     // the request's whole lifetime.
                     continue;
                 } else {
+                    const int cleanup_reserve_step =
+                        (malloc_info.prealloc_reserve_tokens > 0
+                         && config_.group(tag).policy.group_type != CacheGroupType::LINEAR) ?
+                            (reserve_step + malloc_info.prealloc_reserve_tokens) :
+                            reserve_step;
                     kv_cache_groups_[static_cast<size_t>(group_id)]->removeSkippedBlocks(
-                        block_ids, reuseEnabledForGroup(malloc_info, config_, tag), reserve_step);
+                        block_ids, reuseEnabledForGroup(malloc_info, config_, tag), cleanup_reserve_step);
                 }
             }
         }

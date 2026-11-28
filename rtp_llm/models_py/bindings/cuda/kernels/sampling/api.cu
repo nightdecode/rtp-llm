@@ -329,11 +329,12 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                                          const float* __restrict__ top_p_arr,
                                          float    top_p_val,
                                          uint32_t d) {
-    constexpr uint32_t kMaxSmemCand = 4096;
-    constexpr float    kCutoff      = 2.44140625e-4f;  // 1 / 4096
+    constexpr uint32_t kMaxSmemCand = 8192;
+    constexpr float    kCutoff      = 1.220703125e-4f;  // 1 / 8192
 
     const uint32_t row_idx = blockIdx.x;
     const uint32_t tx      = threadIdx.x;
+    const uint32_t lane    = tx & 31u;
     const float    p       = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
     const float*   row_in  = probs + static_cast<int64_t>(row_idx) * d;
     float*         row_out = renormed_prob + static_cast<int64_t>(row_idx) * d;
@@ -343,7 +344,7 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     __shared__ typename BlockReduce::TempStorage reduce_smem;
     __shared__ float                             s_vals[kMaxSmemCand];
     __shared__ uint32_t                          s_cnt;
-    __shared__ float                             s_bcast[4];
+    __shared__ float                             s_bcast[10];
 
     const bool aligned_vec4 = (reinterpret_cast<uintptr_t>(row_in) % 16 == 0)
                               && (reinterpret_cast<uintptr_t>(row_out) % 16 == 0) && ((d & 3u) == 0);
@@ -392,42 +393,91 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     }
     __syncthreads();
 
+    // Also track 8 power-of-2 octave sums below kCutoff (2^-14 .. 2^-21) in registers
+    // during Pass 1 so rare flat/high-entropy rows immediately narrow to 1 octave!
+    constexpr float kOct[8] = {
+        6.103515625e-5f,  // 2^-14
+        3.0517578125e-5f, // 2^-15
+        1.52587890625e-5f,// 2^-16
+        7.62939453125e-6f,// 2^-17
+        3.814697265625e-6f,// 2^-18
+        1.9073486328125e-6f,// 2^-19
+        9.5367431640625e-7f,// 2^-20
+        4.76837158203125e-7f// 2^-21
+    };
+    float t_oct[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto push_warp_cand = [&](float v, bool keep) {
+        uint32_t mask = __ballot_sync(0xffffffffu, keep);
+        if (mask == 0u) return;
+        uint32_t base = 0u;
+        if (lane == 0u) {
+            base = atomicAdd(&s_cnt, static_cast<uint32_t>(__popc(mask)));
+        }
+        base = __shfl_sync(0xffffffffu, base, 0);
+        if (keep) {
+            uint32_t pos = base + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            if (pos < kMaxSmemCand) {
+                s_vals[pos] = v;
+            }
+        }
+    };
+
     float thread_max    = 0.0f;
     float thread_sum_gt = 0.0f;
     if (aligned_vec4) {
         const float4* in4 = reinterpret_cast<const float4*>(row_in);
-        for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
-            float4 v = in4[i];
+        const uint32_t full_iters = d4 / BLOCK_THREADS;
+        for (uint32_t it = 0; it < full_iters; ++it) {
+            float4 v = in4[it * BLOCK_THREADS + tx];
             thread_max = fmaxf(thread_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
-            if (v.x > kCutoff) {
-                thread_sum_gt += v.x;
-                uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < kMaxSmemCand) s_vals[pos] = v.x;
+            float a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = a[j];
+                const bool gt = (x > kCutoff);
+                if (gt) {
+                    thread_sum_gt += x;
+                } else if (x > kOct[7]) {
+#pragma unroll
+                    for (int o = 0; o < 8; ++o) {
+                        if (x > kOct[o]) t_oct[o] += x;
+                    }
+                }
+                push_warp_cand(x, gt);
             }
-            if (v.y > kCutoff) {
-                thread_sum_gt += v.y;
-                uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < kMaxSmemCand) s_vals[pos] = v.y;
+        }
+        const uint32_t rem_idx = full_iters * BLOCK_THREADS + tx;
+        float4 v = (rem_idx < d4) ? in4[rem_idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        thread_max = fmaxf(thread_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        float a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = a[j];
+            const bool gt = (rem_idx < d4) && (x > kCutoff);
+            if (gt) {
+                thread_sum_gt += x;
+            } else if (rem_idx < d4 && x > kOct[7]) {
+#pragma unroll
+                for (int o = 0; o < 8; ++o) {
+                    if (x > kOct[o]) t_oct[o] += x;
+                }
             }
-            if (v.z > kCutoff) {
-                thread_sum_gt += v.z;
-                uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < kMaxSmemCand) s_vals[pos] = v.z;
-            }
-            if (v.w > kCutoff) {
-                thread_sum_gt += v.w;
-                uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < kMaxSmemCand) s_vals[pos] = v.w;
-            }
+            push_warp_cand(x, gt);
         }
     } else {
         for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
-            float v    = row_in[i];
-            thread_max = fmaxf(thread_max, v);
-            if (v > kCutoff) {
-                thread_sum_gt += v;
+            float x    = row_in[i];
+            thread_max = fmaxf(thread_max, x);
+            if (x > kCutoff) {
+                thread_sum_gt += x;
                 uint32_t pos = atomicAdd(&s_cnt, 1u);
-                if (pos < kMaxSmemCand) s_vals[pos] = v;
+                if (pos < kMaxSmemCand) s_vals[pos] = x;
+            } else if (x > kOct[7]) {
+#pragma unroll
+                for (int o = 0; o < 8; ++o) {
+                    if (x > kOct[o]) t_oct[o] += x;
+                }
             }
         }
     }
@@ -449,19 +499,40 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     float low     = use_smem ? kCutoff : 0.0f;
     float high    = max_val;
     float sum_low = use_smem ? sum_gt : 1.0f;
+
+    if (!use_smem) {
+        // Reduce octave sums (each t_oct[o] holds mass in (kOct[o], kCutoff]) -> total > kOct[o] is sum_gt + oct[o]
+        float oct_sum[8];
+#pragma unroll
+        for (int o = 0; o < 8; ++o) {
+            __syncthreads();
+            float s = BlockReduce(reduce_smem).Sum(t_oct[o]);
+            if (tx == 0) s_bcast[o] = sum_gt + s;
+        }
+        __syncthreads();
+        high = fminf(max_val, kCutoff);
+        for (int o = 0; o < 8; ++o) {
+            oct_sum[o] = s_bcast[o];
+            if (oct_sum[o] >= p) {
+                low     = kOct[o];
+                sum_low = oct_sum[o];
+                if (o > 0) high = fminf(high, kOct[o - 1]);
+                break;
+            }
+            high = fminf(high, kOct[o]);
+        }
+    }
+
     float min_gt_low, max_le_high;
-
     int iter = 0;
-    do {
-        const float pivot_0 = __fdiv_rn(__fadd_rn(high, __fmul_rn(2.0f, low)), 3.0f);
-        const float pivot_1 = __fdiv_rn(__fadd_rn(__fmul_rn(2.0f, high), low), 3.0f);
-
-        float t_agg0 = 0.0f;
-        float t_agg1 = 0.0f;
-        min_gt_low   = high;
-        max_le_high  = low;
-
-        if (use_smem) {
+    if (use_smem) {
+        // Ultra-fast in-SMEM ternary search (0 HBM reads!)
+        do {
+            const float pivot_0 = __fdiv_rn(__fadd_rn(high, __fmul_rn(2.0f, low)), 3.0f);
+            const float pivot_1 = __fdiv_rn(__fadd_rn(__fmul_rn(2.0f, high), low), 3.0f);
+            float t_agg0 = 0.0f, t_agg1 = 0.0f;
+            min_gt_low  = high;
+            max_le_high = low;
             for (uint32_t i = tx; i < cnt; i += BLOCK_THREADS) {
                 float v = s_vals[i];
                 if (v > pivot_0) t_agg0 += v;
@@ -469,60 +540,115 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                 if (v > low) min_gt_low = fminf(min_gt_low, v);
                 if (v <= high) max_le_high = fmaxf(max_le_high, v);
             }
-        } else if (aligned_vec4) {
-            const float4* in4 = reinterpret_cast<const float4*>(row_in);
-            for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
-                float4 v = in4[i];
-                float  a[4] = {v.x, v.y, v.z, v.w};
+            float agg0 = BlockReduce(reduce_smem).Sum(t_agg0);
+            __syncthreads();
+            float agg1 = BlockReduce(reduce_smem).Sum(t_agg1);
+            __syncthreads();
+            min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
+            __syncthreads();
+            max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
+            if (tx == 0) {
+                s_bcast[0] = agg0;
+                s_bcast[1] = agg1;
+                s_bcast[2] = min_gt_low;
+                s_bcast[3] = max_le_high;
+            }
+            __syncthreads();
+            agg0        = s_bcast[0];
+            agg1        = s_bcast[1];
+            min_gt_low  = s_bcast[2];
+            max_le_high = s_bcast[3];
+            if (agg1 >= p) {
+                low     = pivot_1;
+                sum_low = agg1;
+            } else if (agg0 >= p) {
+                low     = pivot_0;
+                high    = fminf(pivot_1, max_le_high);
+                sum_low = agg0;
+            } else {
+                high = fminf(pivot_0, max_le_high);
+            }
+            ++iter;
+        } while (min_gt_low != max_le_high && iter < 64);
+    } else {
+        // 7-pivot (8-way!) HBM search: narrows 1 octave by 8x per pass (<= 4 passes instead of 20!)
+        do {
+            const float step = (high - low) * 0.125f;
+            float piv[7];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if (a[j] > pivot_0) t_agg0 += a[j];
-                    if (a[j] > pivot_1) t_agg1 += a[j];
-                    if (a[j] > low) min_gt_low = fminf(min_gt_low, a[j]);
-                    if (a[j] <= high) max_le_high = fmaxf(max_le_high, a[j]);
+            for (int k = 0; k < 7; ++k) {
+                piv[k] = low + step * static_cast<float>(k + 1);
+            }
+            float t_agg[7] = {0, 0, 0, 0, 0, 0, 0};
+            min_gt_low  = high;
+            max_le_high = low;
+            if (aligned_vec4) {
+                const float4* in4 = reinterpret_cast<const float4*>(row_in);
+                for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+                    float4 v = in4[i];
+                    float a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float x = a[j];
+                        if (x > low) min_gt_low = fminf(min_gt_low, x);
+                        if (x <= high) max_le_high = fmaxf(max_le_high, x);
+                        if (x > piv[0]) {
+#pragma unroll
+                            for (int k = 0; k < 7; ++k) {
+                                if (x > piv[k]) t_agg[k] += x;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+                    const float x = row_in[i];
+                    if (x > low) min_gt_low = fminf(min_gt_low, x);
+                    if (x <= high) max_le_high = fmaxf(max_le_high, x);
+                    if (x > piv[0]) {
+#pragma unroll
+                        for (int k = 0; k < 7; ++k) {
+                            if (x > piv[k]) t_agg[k] += x;
+                        }
+                    }
                 }
             }
-        } else {
-            for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
-                float v = row_in[i];
-                if (v > pivot_0) t_agg0 += v;
-                if (v > pivot_1) t_agg1 += v;
-                if (v > low) min_gt_low = fminf(min_gt_low, v);
-                if (v <= high) max_le_high = fmaxf(max_le_high, v);
+#pragma unroll
+            for (int k = 0; k < 7; ++k) {
+                __syncthreads();
+                float s = BlockReduce(reduce_smem).Sum(t_agg[k]);
+                if (tx == 0) s_bcast[k] = s;
             }
-        }
-
-        float agg0 = BlockReduce(reduce_smem).Sum(t_agg0);
-        __syncthreads();
-        float agg1 = BlockReduce(reduce_smem).Sum(t_agg1);
-        __syncthreads();
-        min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
-        __syncthreads();
-        max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
-        if (tx == 0) {
-            s_bcast[0] = agg0;
-            s_bcast[1] = agg1;
-            s_bcast[2] = min_gt_low;
-            s_bcast[3] = max_le_high;
-        }
-        __syncthreads();
-        agg0        = s_bcast[0];
-        agg1        = s_bcast[1];
-        min_gt_low  = s_bcast[2];
-        max_le_high = s_bcast[3];
-
-        if (agg1 >= p) {
-            low     = pivot_1;
-            sum_low = agg1;
-        } else if (agg0 >= p) {
-            low     = pivot_0;
-            high    = fminf(pivot_1, max_le_high);
-            sum_low = agg0;
-        } else {
-            high = fminf(pivot_0, max_le_high);
-        }
-        ++iter;
-    } while (min_gt_low != max_le_high && iter < 64);
+            __syncthreads();
+            min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
+            __syncthreads();
+            max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
+            if (tx == 0) {
+                s_bcast[7] = min_gt_low;
+                s_bcast[8] = max_le_high;
+            }
+            __syncthreads();
+            min_gt_low  = s_bcast[7];
+            max_le_high = s_bcast[8];
+            int best_k  = -1;
+            for (int k = 6; k >= 0; --k) {
+                if (s_bcast[k] >= p) {
+                    best_k = k;
+                    break;
+                }
+            }
+            if (best_k >= 0) {
+                low     = piv[best_k];
+                sum_low = s_bcast[best_k];
+                if (best_k < 6) {
+                    high = fminf(piv[best_k + 1], max_le_high);
+                }
+            } else {
+                high = fminf(piv[0], max_le_high);
+            }
+            ++iter;
+        } while (min_gt_low != max_le_high && (high - low) > high * 1e-6f && iter < 16);
+    }
 
     const float normalizer = 1.0f / fmaxf(sum_low, 1e-8f);
     if (aligned_vec4) {

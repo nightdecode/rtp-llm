@@ -106,6 +106,10 @@ struct MallocInfo {
     // Initial chunk admission reserves fixed sparse banks for this maximum grant.
     int max_chunk_tokens = 0;
 
+    // Optional extra decode lookahead tokens for non-linear KV groups so
+    // high-concurrency async MTP streams cross block boundaries 4x less often.
+    int prealloc_reserve_tokens = 0;
+
     int incrSeqLen() const;
 };
 

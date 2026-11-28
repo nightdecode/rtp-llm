@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <cstring>
 #include <thread>
@@ -756,6 +757,35 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override) {
     // One predicate with the estimators: only a request that actually owns the
     // committed-watermark retirement keeps its linear history across decode.
     malloc_info.linear_cache_policy = linearCachePolicy(std::max(1, batch_kv_cache_resource_->batchSize()));
+
+    // High-concurrency async MTP lookahead: when a non-linear decode stream
+    // actually crosses a block boundary, pre-allocate a few extra blocks (when
+    // plenty of free blocks remain) so subsequent steps stay inside the cached
+    // device page-table snapshot without triggering host-device sync stalls.
+    static const int kv_prealloc_blocks = []() {
+        const char* env = std::getenv("DSV4_PPU_KV_PREALLOC_BLOCKS");
+        if (env != nullptr) {
+            return std::max(0, std::atoi(env));
+        }
+#if defined(USE_PPU) && USE_PPU
+        return 4;
+#else
+        return 0;
+#endif
+    }();
+    if (kv_prealloc_blocks > 0 && !stream_->isContextStream() && !reuseCache()
+        && batch_kv_cache_resource_->batchSize() == 1 && !stream_->hasNumBeams()
+        && resource_context_.cache_manager != nullptr) {
+        const int base_seq_len = seq_len_override >= 0 ? seq_len_override : stream_->seqLength();
+        const int cur_need     = singleBatchNeedBlocks(base_seq_len, static_cast<int>(stream_->reserveStep()));
+        if (cur_need > 0) {
+            const size_t free_blocks = resource_context_.cache_manager->freeBlocksNum();
+            const size_t safety_need = static_cast<size_t>(cur_need) + static_cast<size_t>(kv_prealloc_blocks) * 4 + 256;
+            if (free_blocks > safety_need) {
+                malloc_info.prealloc_reserve_tokens = kv_prealloc_blocks * seqSizePerBlock();
+            }
+        }
+    }
 
     auto result = resource_context_.cache_manager->malloc(malloc_info);
     if (!result.success) {
