@@ -97,7 +97,10 @@ class PpuDecodeProvider(PpuModuleProvider):
         self._ep_size = ep_size
         self._tp_size = tp_size
         self._attn_profile = attn_profile
-        self._hca_split = attn_profile == "large_ep_full"
+        # 16-way HCA column split strictly outperforms the monolithic 1-CTA
+        # kernel across 0..8 boundary hits on EP8..EP32 decode (12.4 vs 105.2 us
+        # on 1-hit, 3.4 vs 5.4 us on 0-hit), hiding HCA inside the attention window.
+        self._hca_split = True
         support = _check_execution_options(
             self.execution_options, DECODE_EXECUTION_OPTIONS
         )

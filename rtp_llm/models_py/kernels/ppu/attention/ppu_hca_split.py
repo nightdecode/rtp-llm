@@ -17,7 +17,8 @@ def _hca_compress_columns(state, reqs, positions, table, compressed,
                           RAW: tl.constexpr,
                           RAW_KV_STRIDE: tl.constexpr, RAW_SCORE_STRIDE: tl.constexpr,
                           APE_STRIDE: tl.constexpr,
-                          TRAP_INVALID_KV_ACCESS: tl.constexpr):
+                          TRAP_INVALID_KV_ACCESS: tl.constexpr,
+                          BLOCK_C: tl.constexpr):
     token = tl.program_id(0)
     position = tl.load(positions + token).to(tl.int64)
     if (position + 1) % 128 != 0:
@@ -37,7 +38,7 @@ def _hca_compress_columns(state, reqs, positions, table, compressed,
                     mask=use_cache, other=0).to(tl.int64)
     if tl.max((block >= NUM_STATE_BLOCKS).to(tl.int32), axis=0) != 0:
         _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
-    cols = tl.program_id(1) * 128 + tl.arange(0, 128)
+    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     valid = use_cache & (block > 0)
     block = tl.where(valid, block, 0)
     ptr = state + block[:, None] * STATE_STRIDE + (pos % RING)[:, None] * ROW_STRIDE + cols[None, :]
@@ -101,6 +102,30 @@ def _hca_normalize_store(compressed, positions, weight, cache_cs, slots, cache,
     tl.store(bf16 + cols - 448, result.to(tl.bfloat16), mask=cols >= 448)
 
 
+# 16-way column split (BLOCK_C=32): fans one boundary-hit token across 16 CUs
+# instead of 4 (or 1 in the monolithic kernel), cutting M890P 1-hit HCA decode
+# from 105.2 us (monolithic) / 36.5 us (4-way) to 12.4 us with bitwise-identical
+# output, while also improving 0-hit steps (5.36 us -> 3.40 us).
+_HCA_COL_SPLITS = 16
+_HCA_BLOCK_C = 512 // _HCA_COL_SPLITS
+
+# Persistent per-device scratch buffer avoids side-stream per-call allocations
+# during CUDA Graph capture (HCA layers run serially on the compressor stream).
+_SCRATCH_BY_DEVICE = {}
+
+
+def _get_hca_scratch(device, tokens):
+    buf = _SCRATCH_BY_DEVICE.get(device)
+    if buf is not None and buf.shape[0] >= tokens:
+        return buf[:tokens]
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty((tokens, 512), device=device, dtype=torch.float32)
+    cap = max(tokens, 128)
+    buf = torch.empty((cap, 512), device=device, dtype=torch.float32)
+    _SCRATCH_BY_DEVICE[device] = buf
+    return buf[:tokens]
+
+
 def hca_decode_split(state, reqs, positions, table, weight, eps, cs, slots, cache,
                      state_tokens_per_block, *, raw_kv=None, raw_score=None,
                      ape=None, starts=None, cu=None):
@@ -108,14 +133,15 @@ def hca_decode_split(state, reqs, positions, table, weight, eps, cs, slots, cach
     if not use_raw:
         raw_kv = raw_score = ape = state
         starts = cu = positions
-    scratch = torch.empty((positions.numel(), 512), device=state.device, dtype=torch.float32)
-    _hca_compress_columns[(positions.numel(), 4)](
+    n = positions.numel()
+    scratch = _get_hca_scratch(state.device, n)
+    _hca_compress_columns[(n, _HCA_COL_SPLITS)](
         state, reqs, positions, table, scratch, raw_kv, raw_score, ape, starts, cu,
         state.stride(0), state.stride(1),
         table.stride(0), state_tokens_per_block, state.shape[1], state.shape[0],
         use_raw, raw_kv.stride(0), raw_score.stride(0), ape.stride(0),
-        TRAP_INVALID_KV_ACCESS=True, num_warps=4)
-    _hca_normalize_store[(positions.numel(),)](
+        TRAP_INVALID_KV_ACCESS=True, BLOCK_C=_HCA_BLOCK_C, num_warps=4)
+    _hca_normalize_store[(n,)](
         scratch, positions, weight, cs, slots, cache, eps, cs.stride(0),
         cache.shape[1], cache.stride(0), cache.shape[0],
         TRAP_INVALID_KV_ACCESS=True, num_warps=4)

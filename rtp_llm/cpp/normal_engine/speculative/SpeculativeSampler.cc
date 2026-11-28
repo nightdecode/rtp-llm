@@ -3,6 +3,9 @@
 #include <cmath>
 #include <vector>
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
+#endif
 #include "rtp_llm/cpp/utils/DebugUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -63,9 +66,18 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
     auto temperature_column = temperature.unsqueeze(1);
 
     for (int64_t step = 0; step < static_cast<int64_t>(propose_step_); ++step) {
-        auto markov_embedding = markov_w1.index_select(0, previous_tokens);
-        auto markov_bias      = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
-        auto logits           = proposal_logits.select(1, step) + markov_bias;
+        auto          markov_embedding = markov_w1.index_select(0, previous_tokens);
+        torch::Tensor logits;
+#if USING_CUDA
+        if (markov_embedding.scalar_type() == torch::kBFloat16 && markov_w2.scalar_type() == torch::kBFloat16) {
+            logits = torch_ext::cublas_gemm_bf16_bf16_fp32_add(
+                markov_embedding, markov_w2, proposal_logits.select(1, step));
+        } else
+#endif
+        {
+            auto markov_bias = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
+            logits           = proposal_logits.select(1, step) + markov_bias;
+        }
 
         // Draft q applies request temperature only. Materialize that exact
         // dense distribution once, sample from it with FlashInfer, and pass
@@ -112,11 +124,22 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraftGreedy(const torch::Tensor& b
     std::vector<torch::Tensor> token_columns;
     token_columns.reserve(propose_step_);
     for (int64_t step = 0; step < static_cast<int64_t>(propose_step_); ++step) {
-        auto markov_embedding = markov_w1.index_select(0, previous_tokens);
-        // Same FP32 logits as sampleDSparkDraft; a separate cast keeps the
-        // add on the vectorized FP32 path (a mixed BF16 + FP32 add is not).
-        auto logits = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
-        logits.add_(proposal_logits.select(1, step));
+        auto          markov_embedding = markov_w1.index_select(0, previous_tokens);
+        torch::Tensor logits;
+#if USING_CUDA
+        if (markov_embedding.scalar_type() == torch::kBFloat16 && markov_w2.scalar_type() == torch::kBFloat16) {
+            // Fused BF16xBF16->FP32 GEMM with beta=1.0 directly accumulates
+            // proposal_logits in FP32, skipping BF16->FP32 cast and add_.
+            logits = torch_ext::cublas_gemm_bf16_bf16_fp32_add(
+                markov_embedding, markov_w2, proposal_logits.select(1, step));
+        } else
+#endif
+        {
+            // Same FP32 logits as sampleDSparkDraft; a separate cast keeps the
+            // add on the vectorized FP32 path (a mixed BF16 + FP32 add is not).
+            logits = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
+            logits.add_(proposal_logits.select(1, step));
+        }
         // A greedy q is the argmax one-hot of these logits at any positive
         // temperature, so no softmax is needed.
         auto draft_tokens = execRowArgmax(logits);

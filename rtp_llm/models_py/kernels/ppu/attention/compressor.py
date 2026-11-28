@@ -723,7 +723,7 @@ def run_fused_compress_kv_write(
         and compress_ratio == 128
         and not overlap
         and state_width == 512
-        and 0 < N <= 12
+        and 0 < N <= 128
         and hca_split
     ):
         from rtp_llm.models_py.kernels.ppu.attention.ppu_hca_split import hca_decode_split

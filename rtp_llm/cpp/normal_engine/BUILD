@@ -87,6 +87,7 @@ cc_library(
         "//rtp_llm/models_py/bindings:op_defs",
     ] + select({
         "//:using_cuda": [
+            "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",
             "//rtp_llm/models_py/bindings/cuda/ops:standalone_ops",
             "//rtp_llm/models_py/bindings/cuda/kernels:mtp_target_verify_prepare",
             "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",

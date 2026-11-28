@@ -445,11 +445,13 @@ class PpuFP4Indexer(IndexerFP8):
             cached = step_cache.get(key)
             if cached is not None:
                 return cached
-        # C4 writes only newly completed compressed entries. Each query's
-        # own length excludes later appended entries.
-        lengths = lengths.reshape(tokens, 1).to(torch.int32).contiguous()
-        table = self._kv_block_table[:batch].to(torch.int32)
-        table = table.repeat_interleave(width, dim=0).contiguous()
+        # Each verify request has monotonically non-decreasing compressed
+        # lengths across its ``width`` queries (or all zeros when padded), so
+        # DeepGEMM's scheduler reads ``lengths[r, width - 1]`` once and scores
+        # all ``width`` queries in a single K-cache pass; ``topk_decode`` then
+        # strictly masks each row to its own causal ``lengths[r, j]``.
+        lengths = lengths.reshape(batch, width).to(torch.int32).contiguous()
+        table = self._kv_block_table[:batch].to(torch.int32).contiguous()
         schedule = paged_score_schedule(lengths, self._kv_pool_view.shape[1], self.n_heads)
         inputs = (lengths, table, schedule, score_width)
         if key is not None:
@@ -494,8 +496,8 @@ class PpuFP4Indexer(IndexerFP8):
                 meta, batch, width, step_cache
             )
             logits = paged_score(
-                q.reshape(tokens, 1, self.n_heads, 64),
-                qs.reshape(tokens, 1, self.n_heads),
+                q.reshape(batch, width, self.n_heads, 64),
+                qs.reshape(batch, width, self.n_heads),
                 weights,
                 self._kv_pool_view,
                 table,

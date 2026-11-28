@@ -313,19 +313,24 @@ def norm_rope_store(
 
 
 def paged_score_schedule(lengths, page_size, heads):
-    """DeepGEMM split plan for ``paged_score`` over int32 ``[tokens, 1]`` lengths.
+    """DeepGEMM split plan for ``paged_score`` over int32 ``[batch, next_n]`` lengths.
 
     Without the (next_n, heads, packed bytes per head, bytes per element)
     hint, PPU DeepGEMM plans in its compatibility mode: 48 verify rows over
     ~11k entries take 88 us instead of 42 us, with bitwise-identical logits.
+    Passing native ``next_n = width`` (1..6) further shares each request's KV
+    cache reads across all verify queries and avoids kNextN=1 register spills.
     """
     import deep_gemm
 
+    if lengths.ndim != 2 or not 1 <= lengths.shape[1] <= 6:
+        raise ValueError("FP4 paged Decode schedule requires int32 [B, 1..6] lengths")
+    next_n = int(lengths.shape[1])
     return deep_gemm.get_paged_mqa_logits_metadata(
         lengths,
         page_size,
         deep_gemm.get_num_sms(),
-        metadata_extra=(1, heads, 64, 1),
+        metadata_extra=(next_n, heads, 64, 1),
     )
 
 
@@ -339,12 +344,19 @@ def paged_score(
     """
     import deep_gemm
 
-    if q.ndim != 4 or q.shape[1] != 1 or q.shape[-1] != 64:
-        raise ValueError("FP4 paged Decode requires [B,1,H,64] packed Q")
+    if q.ndim != 4 or not 1 <= q.shape[1] <= 6 or q.shape[-1] != 64:
+        raise ValueError("FP4 paged Decode requires [B,1..6,H,64] packed Q")
     if cache.dtype != torch.uint8 or cache.ndim != 3 or cache.shape[-1] != 68:
         raise ValueError("FP4 paged Decode requires native 68-byte cache entries")
-    if lengths.dtype != torch.int32 or block_table.dtype != torch.int32:
-        raise ValueError("FP4 paged Decode requires int32 lengths and block tables")
+    if (
+        lengths.dtype != torch.int32
+        or block_table.dtype != torch.int32
+        or lengths.shape != (q.shape[0], q.shape[1])
+        or block_table.shape[0] != q.shape[0]
+    ):
+        raise ValueError(
+            "FP4 paged Decode requires int32 [B,next_n] lengths and [B,*] block tables"
+        )
     page_size = cache.shape[1]
     if schedule is None:
         schedule = paged_score_schedule(lengths, page_size, q.shape[2])
