@@ -74,6 +74,10 @@ def hc_post_sum(routed, shared, residual, post, comb):
     # Each CTA reads all four residual lanes for its disjoint column tile
     # before storing. Preserve HC.post's existing in-place buffer contract.
     out = residual
+    from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_cuda import try_cuda_hc_post_sum
+
+    if try_cuda_hc_post_sum(routed, shared, residual, post, comb, out, fuse_sum=True):
+        return out
     _hc_post_sum[(rows, triton.cdiv(4096, block))](
         routed,
         shared,

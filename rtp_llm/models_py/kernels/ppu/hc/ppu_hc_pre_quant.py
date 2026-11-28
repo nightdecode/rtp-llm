@@ -307,6 +307,7 @@ def hc_pre_norm_quantized(
     *,
     column_scales=True,
     scale_ue8m0=False,
+    use_splitcta=None,
 ):
     leading = residual.shape[:-2]
     rows = residual.numel() // 16384
@@ -321,33 +322,60 @@ def hc_pre_norm_quantized(
         dtype=torch.float32,
         device=residual.device,
     )
-    _mhc_pre_norm_quant(
-        4096,
-        rms_eps,
-        hc_eps,
-        hc_eps,
-        2.0,
-        sinkhorn_iters,
-        n_splits=partials.shape[0],
-        mhc_mult=4,
-        parallel_reduction=True,
-        fuse_norm=True,
-        norm_eps=norm_eps,
-        column_scales=column_scales,
-        scale_ue8m0=scale_ue8m0,
-    )(
-        partials,
-        squares,
-        scale,
-        base,
-        residual.view(rows, 4, 4096),
-        post,
-        comb,
-        y,
-        weight,
-        payload,
-        scales,
-    )
+    res_view = residual.view(rows, 4, 4096)
+    dispatched = False
+    if use_splitcta is not False and 0 < rows <= 512 and residual.is_cuda:
+        from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_cuda import (
+            try_cuda_pre_norm_quant,
+        )
+
+        dispatched = try_cuda_pre_norm_quant(
+            partials,
+            squares,
+            scale,
+            base,
+            res_view,
+            weight,
+            post,
+            comb,
+            y,
+            payload,
+            scales,
+            rms_eps=rms_eps,
+            hc_eps=hc_eps,
+            sinkhorn_iters=sinkhorn_iters,
+            norm_eps=norm_eps,
+            column_scales=column_scales,
+            scale_ue8m0=scale_ue8m0,
+        )
+    if not dispatched:
+        _mhc_pre_norm_quant(
+            4096,
+            rms_eps,
+            hc_eps,
+            hc_eps,
+            2.0,
+            sinkhorn_iters,
+            n_splits=partials.shape[0],
+            mhc_mult=4,
+            parallel_reduction=True,
+            fuse_norm=True,
+            norm_eps=norm_eps,
+            column_scales=column_scales,
+            scale_ue8m0=scale_ue8m0,
+        )(
+            partials,
+            squares,
+            scale,
+            base,
+            res_view,
+            post,
+            comb,
+            y,
+            weight,
+            payload,
+            scales,
+        )
     return (
         y.view(*leading, 4096),
         post.view(*leading, 4, 1),

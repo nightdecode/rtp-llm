@@ -63,7 +63,10 @@ class DecodeFusionsTest(unittest.TestCase):
             torch.randn((24, 16384), device="cuda") / 128,
             torch.randn(24, device="cuda"),
             torch.ones(3, device="cuda"),
-            options={"DSV4_MHC_PRE_GEMM_BACKEND": "deepgemm_deterministic"},
+            options={
+                "DSV4_MHC_PRE_GEMM_BACKEND": "deepgemm_deterministic",
+                "DSV4_PPU_DECODE_MHC_SPLITCTA": "0",
+            },
             dim=4096,
             hc_mult=4,
             hc_sinkhorn_iters=20,

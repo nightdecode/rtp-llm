@@ -210,6 +210,15 @@ def mhc_post_fwd(
         assert out.device == residual.device and out.is_contiguous()
         rows = num_seqs * num_tokens
         if rows:
+            if not prefill_tuned and rows <= 512 and residual.is_cuda:
+                from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_cuda import (
+                    try_cuda_hc_post_sum,
+                )
+
+                if try_cuda_hc_post_sum(
+                    x, x, residual, post_layer_mix, comb_res_mix, out, fuse_sum=False
+                ):
+                    return out
             # Avoid the TileLang shared-memory staging for the Flash path.
             # Each column tile reads all residual lanes before writing output.
             block = 512 if prefill_tuned and 1024 <= rows <= 65536 else 256

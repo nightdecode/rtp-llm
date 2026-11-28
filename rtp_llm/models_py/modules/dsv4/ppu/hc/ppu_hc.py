@@ -35,6 +35,10 @@ class PpuHCUnit(TileLangHCUnit):
             and tp_size == 4
             and options.get("DSV4_PPU_PREFILL_HC_POST", "1") == "1"
         )
+        self._decode_mhc_splitcta = (
+            allow_graph
+            and options.get("DSV4_PPU_DECODE_MHC_SPLITCTA", "1") == "1"
+        )
         self._prenorm_partials = None
         self._backend = options.get(
             "DSV4_MHC_PRE_GEMM_BACKEND", "deepgemm_deterministic"
@@ -198,6 +202,7 @@ class PpuHCUnit(TileLangHCUnit):
             norm.variance_epsilon,
             column_scales=False,
             scale_ue8m0=True,
+            use_splitcta=False,
         )
 
     def _pre_operator(
@@ -310,4 +315,5 @@ class PpuHCUnit(TileLangHCUnit):
                 self.hc_sinkhorn_iters,
                 norm.variance_epsilon,
                 scale_ue8m0=scale_ue8m0,
+                use_splitcta=self._decode_mhc_splitcta,
             )
