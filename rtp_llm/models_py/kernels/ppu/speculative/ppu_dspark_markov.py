@@ -26,11 +26,11 @@ def _dspark_markov_mm_add_argmax_stage1(
     part_val_ptr,
     part_idx_ptr,
     V_size,
+    B_rt,
     stride_w1_v,
     stride_w2_v,
     stride_prop_b,
     stride_part_b,
-    B: tl.constexpr,
     M_PAD: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -41,7 +41,7 @@ def _dspark_markov_mm_add_argmax_stage1(
     mask_n = offs_n < V_size
 
     offs_m = tl.arange(0, M_PAD)
-    mask_m = offs_m < B
+    mask_m = offs_m < B_rt
     tok = tl.load(prev_tokens_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
 
     acc = tl.zeros((M_PAD, BLOCK_N), dtype=tl.float32)
@@ -185,11 +185,11 @@ def dspark_markov_greedy_step(
         part_val,
         part_idx,
         vocab,
+        batch,
         markov_w1.stride(0),
         markov_w2.stride(0),
         proposal_logits.stride(0),
         part_val.stride(0),
-        B=batch,
         M_PAD=m_pad,
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,

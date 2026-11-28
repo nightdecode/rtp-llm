@@ -116,6 +116,23 @@ class AttentionGemmConfigTest(unittest.TestCase):
             decode_attention_gemm_config(56, 1024, 4096, groups=8, ep_size=8)
         )
 
+    @patch("deep_gemm.jit_kernels.utils.get_num_sms", return_value=39)
+    def test_highbs_m320_m384_tiles_and_rollback(self, _):
+        for m in (320, 384):
+            wo_b = decode_attention_gemm_config(m, 4096, 8192, ep_size=8)
+            self.assertIsNotNone(wo_b)
+            self.assertEqual(wo_b[1:7], (192, 256, 128, 48, 64, 4))
+            wq_b = decode_attention_gemm_config(m, 32768, 1024, ep_size=8)
+            self.assertIsNotNone(wq_b)
+            self.assertEqual(wq_b[1:7], (192, 256, 128, 48, 64, 3))
+            wo_a = decode_attention_gemm_config(m, 1024, 4096, groups=8, ep_size=8)
+            self.assertIsNotNone(wo_a)
+            self.assertEqual(wo_a[1:7], (192, 256, 128, 48, 64, 4))
+        with patch.dict(os.environ, {"DSV4_PPU_HIGHBS_ATTN_TILES": "0"}):
+            self.assertIsNone(decode_attention_gemm_config(384, 4096, 8192, ep_size=8))
+            self.assertIsNone(decode_attention_gemm_config(384, 32768, 1024, ep_size=8))
+            self.assertIsNone(decode_attention_gemm_config(384, 1024, 4096, groups=8, ep_size=8))
+
     @patch("deep_gemm.jit_kernels.utils.get_num_sms", return_value=20)
     def test_different_sm_allocation_keeps_the_library_dispatcher(self, _):
         self.assertIsNone(decode_attention_gemm_config(4, 4096, 8192, ep_size=32))
