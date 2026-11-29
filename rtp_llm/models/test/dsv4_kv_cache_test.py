@@ -400,6 +400,7 @@ class Dsv4PostBuildModelConfigTest(TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DSV4_FIXED_POOL_BLOCKS", None)
             os.environ.pop("DSV4_HCA_STATE_POOL_BLOCKS", None)
+            os.environ.pop("ROLE_TYPE", None)
             DeepSeekV4._post_build_model_config(config)
 
         by_tag = self._by_tag(config.kv_cache_spec_descs)
@@ -407,6 +408,44 @@ class Dsv4PostBuildModelConfigTest(TestCase):
             by_tag[HCA_STATE_TAG].capacity.explicit_block_num,
             DSV4_HCA_STATE_POOL_BLOCKS,
         )
+
+    def test_post_build_ppu_decode_defaults_fixed_pool_blocks_with_opt_out(self):
+        from rtp_llm.models import deepseek_v4 as dsv4_mod
+
+        with patch.object(dsv4_mod, "_is_ppu_flash", return_value=True):
+            # Decode with unset env -> defaults fixed pools to 512.
+            cfg_default = self._model_config()
+            with patch.dict(os.environ, {"ROLE_TYPE": "DECODE"}, clear=False):
+                os.environ.pop("DSV4_FIXED_POOL_BLOCKS", None)
+                os.environ.pop("DSV4_HCA_STATE_POOL_BLOCKS", None)
+                DeepSeekV4._post_build_model_config(cfg_default)
+            by_tag = self._by_tag(cfg_default.kv_cache_spec_descs)
+            for tag in DSV4_FIXED_POOL_TAGS:
+                self.assertEqual(by_tag[tag].capacity.explicit_block_num, 512, tag)
+
+            # Explicit DSV4_FIXED_POOL_BLOCKS=0 disables pinning.
+            cfg_optout = self._model_config()
+            with patch.dict(
+                os.environ,
+                {"ROLE_TYPE": "DECODE", "DSV4_FIXED_POOL_BLOCKS": "0"},
+                clear=False,
+            ):
+                os.environ.pop("DSV4_HCA_STATE_POOL_BLOCKS", None)
+                DeepSeekV4._post_build_model_config(cfg_optout)
+            by_tag_optout = self._by_tag(cfg_optout.kv_cache_spec_descs)
+            self.assertIsNone(by_tag_optout[SWA_KV_TAG].capacity)
+            self.assertEqual(
+                by_tag_optout[HCA_STATE_TAG].capacity.explicit_block_num,
+                DSV4_HCA_STATE_POOL_BLOCKS,
+            )
+
+            # Prefill with unset env keeps fixed pools uncapped.
+            cfg_prefill = self._model_config()
+            with patch.dict(os.environ, {"ROLE_TYPE": "PREFILL"}, clear=False):
+                os.environ.pop("DSV4_FIXED_POOL_BLOCKS", None)
+                os.environ.pop("DSV4_HCA_STATE_POOL_BLOCKS", None)
+                DeepSeekV4._post_build_model_config(cfg_prefill)
+            self.assertIsNone(self._by_tag(cfg_prefill.kv_cache_spec_descs)[SWA_KV_TAG].capacity)
 
 
 if __name__ == "__main__":

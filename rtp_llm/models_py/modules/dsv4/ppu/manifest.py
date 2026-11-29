@@ -1,5 +1,6 @@
 """Configuration gates for the DeepSeek V4 Flash PPU implementation."""
 
+import logging
 import os
 from typing import NamedTuple
 
@@ -134,6 +135,27 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
     support = _check_execution_options(options, required)
     if not support.supported:
         raise ValueError(support.reason)
+    if int(os.environ.get("WORLD_RANK", os.environ.get("LOCAL_RANK", "0"))) == 0:
+        logging.info(
+            "[PPU DSV4] effective config: role=%s model=%s world=%d tp=%d dp=%d ep=%d "
+            "cp=%s spec_depth=%d max_gen_bs=%d prefix_reuse=%s moe_backend=%s",
+            role,
+            model_config.model_type,
+            parallelism.world_size,
+            parallelism.tp_size,
+            parallelism.dp_size,
+            parallelism.ep_size,
+            cp_cfg.is_enabled(),
+            model_config.gen_num_per_cycle,
+            max_generate_batch_size,
+            os.environ.get("DSV4_PPU_PREFIX_REUSE", "0"),
+            options.get(
+                "DSV4_PPU_DECODE_MOE_BACKEND"
+                if role == "DECODE"
+                else "DSV4_PPU_PREFILL_MOE_BACKEND",
+                "default",
+            ),
+        )
     if role == "DECODE":
         from rtp_llm.models_py.modules.dsv4.ppu.ppu_decode_provider import PpuDecodeProvider
 

@@ -849,7 +849,10 @@ std::pair<torch::Tensor, torch::Tensor> execDSparkMarkovStochasticChain(const to
 
 torch::Tensor execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor& weight) {
 #if defined(USE_PPU) && USE_PPU
-    const char* env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A");
+    const char* env = std::getenv("DSV4_PPU_LM_HEAD_DEEPGEMM");
+    if (env == nullptr) {
+        env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A");
+    }
     if (env != nullptr && std::string(env) == "0") {
         return torch::Tensor();
     }
@@ -861,8 +864,12 @@ torch::Tensor execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor
         || !weight.is_contiguous()) {
         return torch::Tensor();
     }
-    int64_t max_m = 512;
-    if (const char* max_m_env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M"); max_m_env != nullptr && *max_m_env) {
+    int64_t     max_m     = 512;
+    const char* max_m_env = std::getenv("DSV4_PPU_LM_HEAD_DEEPGEMM_MAX_M");
+    if (max_m_env == nullptr || !*max_m_env) {
+        max_m_env = std::getenv("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M");
+    }
+    if (max_m_env != nullptr && *max_m_env) {
         const auto parsed = std::strtoll(max_m_env, nullptr, 10);
         if (parsed > 0) {
             max_m = parsed;

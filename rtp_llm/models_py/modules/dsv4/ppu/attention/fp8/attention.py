@@ -1188,7 +1188,9 @@ class AttentionFP8(_BaseAttentionFP8):
                 )
             with record_function_range("dsv4.fp8.attn.csa_overlap.swa_write"):
                 qkv = self._ensure_prefill_kv_full(qkv, common)
-                self._prefill_write_swa_fp8_paged(common, qkv.kv_full)
+                self._prefill_write_swa_fp8_paged(
+                    common, qkv.kv_full, cache_rope=qkv.cache_rope
+                )
 
             def wait_main_before_indexer_k() -> None:
                 if main_pending is None:

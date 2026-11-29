@@ -69,11 +69,31 @@ class FlashMLAWriterBackendTest(unittest.TestCase):
             cases = (
                 ("PREFILL", "/writer.so", None),
                 ("DECODE", "", None),
+                ("DECODE", "0", None),
+                ("DECODE", "none", None),
                 ("DECODE", "/writer.so", "writer"),
             )
             for role, path, expected in cases:
                 with patch.dict(os.environ, {"ROLE_TYPE": role, "DSV4_PPU_FLASHMLA_WRITER_PATH": path}):
                     self.assertEqual(writer_backend.get_writer_backend(), expected)
+            self.assertEqual(load.call_count, 1)
+
+    def test_writer_backend_autodiscovers_bundled_library_on_decode_when_unset(self):
+        from pathlib import Path
+
+        bundled = Path("/opt/rtp_llm/libs/flashmla_writer_a8a0e3ec/flash_mla_cuda.so")
+        with (
+            patch.object(writer_backend, "default_writer_path", return_value=bundled),
+            patch.object(writer_backend, "load_writer_backend", return_value="bundled-writer") as load,
+        ):
+            with patch.dict(os.environ, {"ROLE_TYPE": "DECODE"}, clear=False):
+                os.environ.pop("DSV4_PPU_FLASHMLA_WRITER_PATH", None)
+                self.assertEqual(writer_backend.get_writer_backend(), "bundled-writer")
+            load.assert_called_once_with(str(bundled))
+
+            with patch.dict(os.environ, {"ROLE_TYPE": "PREFILL"}, clear=False):
+                os.environ.pop("DSV4_PPU_FLASHMLA_WRITER_PATH", None)
+                self.assertIsNone(writer_backend.get_writer_backend())
             self.assertEqual(load.call_count, 1)
 
 

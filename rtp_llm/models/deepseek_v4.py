@@ -66,6 +66,7 @@ SCORING_FUNC_SIGMOID = 1
 SCORING_FUNC_SQRT_SOFTPLUS = 2  # DeepSeek-V4
 
 _TRUTHY_ENV_VALUES = ("yes", "true", "t", "1", "on")
+_PPU_DECODE_DEFAULT_FIXED_POOL_BLOCKS = 512
 
 
 def _is_prefill_role(role_type: object) -> bool:
@@ -715,6 +716,18 @@ class DeepSeekV4(DeepSeekV2):
             None if kv_cache_config is None else kv_cache_config.dsv4_fixed_pool_blocks,
             "DSV4_FIXED_POOL_BLOCKS",
         )
+        if (
+            fixed_pool_blocks == 0
+            and os.environ.get("DSV4_FIXED_POOL_BLOCKS") is None
+            and _is_ppu_flash(model_config)
+            and os.environ.get("ROLE_TYPE", "").upper() == "DECODE"
+        ):
+            fixed_pool_blocks = _PPU_DECODE_DEFAULT_FIXED_POOL_BLOCKS
+            logging.info(
+                "DeepSeek-V4 PPU Decode defaulting DSV4_FIXED_POOL_BLOCKS=%d "
+                "(set DSV4_FIXED_POOL_BLOCKS=0 to disable fixed-pool capping)",
+                fixed_pool_blocks,
+            )
         if fixed_pool_blocks > 0:
             for tag in DSV4_FIXED_POOL_TAGS:
                 apply_dsv4_explicit_pool_blocks(descs, tag, fixed_pool_blocks)

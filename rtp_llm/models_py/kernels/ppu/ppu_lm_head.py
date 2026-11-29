@@ -40,11 +40,29 @@ def _load_bf16_gemm_nt():
     return _BF16_GEMM_NT
 
 
+def ppu_lm_head_enabled() -> bool:
+    raw = os.environ.get("DSV4_PPU_LM_HEAD_DEEPGEMM")
+    if raw is None:
+        raw = os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A", "1")
+    return raw != "0"
+
+
+def ppu_lm_head_max_m() -> int:
+    raw = os.environ.get("DSV4_PPU_LM_HEAD_DEEPGEMM_MAX_M")
+    if not raw:
+        raw = os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M", "512")
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else 512
+    except (TypeError, ValueError):
+        return 512
+
+
 def bf16_lm_head_route_a(
     hidden: torch.Tensor, weight: torch.Tensor
 ) -> Optional[torch.Tensor]:
     """Compute BF16 hidden [M, K] @ weight [N, K]^T -> FP32 [M, N] on M890P Decode."""
-    if os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A", "1") == "0":
+    if not ppu_lm_head_enabled():
         return None
     if os.environ.get("ROLE_TYPE", "").upper() == "PREFILL":
         return None
@@ -61,7 +79,7 @@ def bf16_lm_head_route_a(
         return None
     m, k = int(hidden.shape[0]), int(hidden.shape[1])
     n, wk = int(weight.shape[0]), int(weight.shape[1])
-    max_m = int(os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M", "512"))
+    max_m = ppu_lm_head_max_m()
     if (
         m <= 0
         or m > max_m

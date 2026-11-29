@@ -75,7 +75,8 @@ class PrefillDefaultsTest(unittest.TestCase):
         decode = self.hc(allow_graph=True)
         self.assertFalse(decode._prefill_quant)
         self.assertFalse(decode._prefill_post)
-        self.assertFalse(self.hc(tp_size=1)._prefill_post)
+        self.assertTrue(self.hc(tp_size=1)._prefill_post)
+        self.assertFalse(self.hc(tp_size=2)._prefill_post)
 
     def test_hc_unsupported_inputs_return_to_original_norm(self):
         hc = self.hc(fuse_norm=True)

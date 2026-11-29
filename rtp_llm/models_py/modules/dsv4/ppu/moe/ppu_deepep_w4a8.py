@@ -65,6 +65,7 @@ _RESOURCES = _SharedExpertResources()
 
 class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
     name = "ppu_deepep_w4a8"
+    _LOGGED_LAYOUT = False
 
     def __init__(self, cfg, **kwargs):
         super().__init__(cfg, **kwargs)
@@ -135,13 +136,14 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
             )
         else:
             cfg = self._configs
-        if not self._logged_layout:
-            self._logged_layout = True
-            logging.info(
-                "[ppu-deepep-w4a8] dispatch payload %s %s, scale %s %s, counts %s, expected_m %d, tile %s",
-                tuple(payload.shape), payload.dtype, tuple(scale.shape), scale.dtype,
-                tuple(counts.shape), expected_m, cfg,
-            )
+        if not PpuDeepEPW4A8Strategy._LOGGED_LAYOUT:
+            PpuDeepEPW4A8Strategy._LOGGED_LAYOUT = True
+            if int(os.environ.get("WORLD_RANK", os.environ.get("LOCAL_RANK", "0"))) == 0:
+                logging.info(
+                    "[ppu-deepep-w4a8] dispatch payload %s %s, scale %s %s, counts %s, expected_m %d, tile %s",
+                    tuple(payload.shape), payload.dtype, tuple(scale.shape), scale.dtype,
+                    tuple(counts.shape), expected_m, cfg,
+                )
         combine_slot = buffer.get_next_low_latency_combine_buffer(handle)
         stream, workspace = _RESOURCES.bind(
             x.device, payload.shape[0], payload.shape[1], self.cfg.moe_inter_dim

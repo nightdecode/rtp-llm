@@ -79,11 +79,33 @@ def load_writer_backend(path):
     return result
 
 
+_BUNDLED_WRITER_REL = Path(
+    "libs/flashmla_writer_a8a0e3ec/flash_mla_cuda.cpython-312-x86_64-linux-gnu.so"
+)
+_OPT_OUT_VALUES = frozenset({"", "0", "none", "off", "false"})
+
+
+def default_writer_path():
+    """Return the bundled PPU FlashMLA Decode writer library path if present."""
+    candidate = Path(__file__).resolve().parents[7] / _BUNDLED_WRITER_REL
+    return candidate if candidate.is_file() else None
+
+
 def get_writer_backend():
-    path = os.environ.get('DSV4_PPU_FLASHMLA_WRITER_PATH', '')
+    raw_path = os.environ.get('DSV4_PPU_FLASHMLA_WRITER_PATH')
     role = os.environ.get('ROLE_TYPE', '')
-    if not path or role == 'PREFILL':
+    if role == 'PREFILL':
         return None
+    if raw_path is not None:
+        path = raw_path.strip()
+        if path.lower() in _OPT_OUT_VALUES:
+            return None
+        if role != 'DECODE':
+            raise RuntimeError('explicit writer dependency requires ROLE_TYPE=DECODE')
+        return load_writer_backend(path)
     if role != 'DECODE':
-        raise RuntimeError('explicit writer dependency requires ROLE_TYPE=DECODE')
-    return load_writer_backend(path)
+        return None
+    bundled = default_writer_path()
+    if bundled is None:
+        return None
+    return load_writer_backend(str(bundled))

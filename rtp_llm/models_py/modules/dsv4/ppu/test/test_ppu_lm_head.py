@@ -17,6 +17,20 @@ class PpuLmHeadGuardTest(unittest.TestCase):
             self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
         with patch.dict(os.environ, {"DSV4_PPU_LM_HEAD_ROUTE_A": "0"}):
             self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
+        with patch.dict(os.environ, {"DSV4_PPU_LM_HEAD_DEEPGEMM": "0"}):
+            self.assertFalse(ppu_lm_head.ppu_lm_head_enabled())
+            self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
+        with patch.dict(
+            os.environ,
+            {
+                "DSV4_PPU_LM_HEAD_DEEPGEMM": "1",
+                "DSV4_PPU_LM_HEAD_ROUTE_A": "0",
+                "DSV4_PPU_LM_HEAD_DEEPGEMM_MAX_M": "256",
+                "DSV4_PPU_LM_HEAD_ROUTE_A_MAX_M": "128",
+            },
+        ):
+            self.assertTrue(ppu_lm_head.ppu_lm_head_enabled())
+            self.assertEqual(ppu_lm_head.ppu_lm_head_max_m(), 256)
 
 
 @unittest.skipUnless(
