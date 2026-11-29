@@ -172,16 +172,27 @@ class PpuWoAFp8Linear(nn.Module):
             dtype=torch.bfloat16,
         )
         if payload.shape[1]:
-            from deep_gemm.jit_kernels.einsum import fp8_bmm
+            import deep_gemm
 
-            fp8_bmm(
-                payload,
-                scales,
-                self.weight,
-                self.weight_scale,
-                out,
-                configs=self._decode_config(payload.shape[1]),
-            )
+            if getattr(deep_gemm, "_C", None) is not None:
+                self._einsum(
+                    "bhr,hdr->bhd",
+                    (payload.permute(1, 0, 2), scales.permute(1, 0, 2)),
+                    (self.weight, self.weight_scale),
+                    out,
+                    recipe=(1, 128, 128),
+                )
+            else:
+                from deep_gemm.jit_kernels.einsum import fp8_bmm
+
+                fp8_bmm(
+                    payload,
+                    scales,
+                    self.weight,
+                    self.weight_scale,
+                    out,
+                    configs=self._decode_config(payload.shape[1]),
+                )
         return out
 
     def forward(

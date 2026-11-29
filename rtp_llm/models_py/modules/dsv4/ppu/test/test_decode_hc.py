@@ -139,7 +139,10 @@ class DecodeHCTest(unittest.TestCase):
             torch, "sum", side_effect=AssertionError("unfused HC reduction")
         ):
             y, post, comb = unit.pre(residual)
-        self.assertEqual(observed, [(64, 8, 24)])
+        import deep_gemm
+
+        expected_splits = 1 if getattr(deep_gemm, "_C", None) is not None else 64
+        self.assertEqual(observed, [(expected_splits, 8, 24)])
         self.assertTrue(torch.equal(y, torch.full_like(y, 2)))
         self.assertTrue(torch.equal(post, torch.ones_like(post)))
         torch.testing.assert_close(comb, torch.full_like(comb, 0.25), rtol=0, atol=1e-6)

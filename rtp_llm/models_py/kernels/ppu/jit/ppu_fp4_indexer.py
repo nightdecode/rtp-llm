@@ -312,19 +312,41 @@ def norm_rope_store(
     )
 
 
+_QUERY_INDICES_CACHE = {}
+
+
+def _query_indices(tokens: int, device: torch.device) -> torch.Tensor:
+    key = (tokens, device)
+    cached = _QUERY_INDICES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    indices = torch.arange(tokens, dtype=torch.int32, device=device)
+    if not torch.cuda.is_current_stream_capturing():
+        _QUERY_INDICES_CACHE[key] = indices
+    return indices
+
+
 def paged_score_schedule(lengths, page_size, heads):
     """DeepGEMM split plan for ``paged_score`` over int32 ``[batch, next_n]`` lengths.
 
-    Without the (next_n, heads, packed bytes per head, bytes per element)
-    hint, PPU DeepGEMM plans in its compatibility mode: 48 verify rows over
-    ~11k entries take 88 us instead of 42 us, with bitwise-identical logits.
-    Passing native ``next_n = width`` (1..6) further shares each request's KV
-    cache reads across all verify queries and avoids kNextN=1 register spills.
+    Precompiled PPU DeepGEMM 1.1.0+ requires ``next_n == 1`` with explicit
+    per-query request indices and logical ``head_dim=128`` MXFP4 metadata;
+    legacy 1.0.0 uses packed ``(next_n, heads, 64, 1)`` metadata.
     """
     import deep_gemm
 
     if lengths.ndim != 2 or not 1 <= lengths.shape[1] <= 6:
         raise ValueError("FP4 paged Decode schedule requires int32 [B, 1..6] lengths")
+    if getattr(deep_gemm, "_C", None) is not None:
+        lengths_flat = lengths.reshape(-1, 1).contiguous()
+        indices = _query_indices(int(lengths_flat.shape[0]), lengths.device)
+        return deep_gemm.get_paged_mqa_logits_metadata(
+            lengths_flat,
+            page_size,
+            deep_gemm.get_num_sms(),
+            indices=indices,
+            metadata_extra=(1, heads, 128, torch.int8),
+        )
     next_n = int(lengths.shape[1])
     return deep_gemm.get_paged_mqa_logits_metadata(
         lengths,
@@ -360,6 +382,30 @@ def paged_score(
     page_size = cache.shape[1]
     if schedule is None:
         schedule = paged_score_schedule(lengths, page_size, q.shape[2])
+    if getattr(deep_gemm, "_C", None) is not None:
+        batch, next_n, heads, _ = q.shape
+        tokens = batch * next_n
+        q_flat = q.reshape(tokens, 1, heads, 64).contiguous()
+        qs_flat = q_scales.reshape(tokens, 1, heads).contiguous()
+        lens_flat = lengths.reshape(tokens, 1).contiguous()
+        bt_flat = (
+            block_table.contiguous()
+            if next_n == 1
+            else block_table.repeat_interleave(next_n, dim=0).contiguous()
+        )
+        w_bf16 = weights.reshape(tokens, heads).to(torch.bfloat16).contiguous()
+        indices = _query_indices(tokens, q.device)
+        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            (q_flat, qs_flat),
+            cache.view(cache.shape[0], page_size, 1, 68),
+            w_bf16,
+            lens_flat,
+            bt_flat,
+            schedule,
+            max_context,
+            indices=indices,
+        )
+        return logits.float() if logits.dtype != torch.float32 else logits
     return deep_gemm.fp8_fp4_paged_mqa_logits(
         (q.contiguous(), q_scales.contiguous()),
         cache.view(cache.shape[0], page_size, 1, 68),

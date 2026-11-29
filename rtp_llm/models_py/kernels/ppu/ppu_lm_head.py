@@ -1,19 +1,16 @@
-"""Decode BF16xBF16->FP32 lm_head via deep_gemm_route_a._C.bf16_gemm_nt on M890P.
+"""Decode BF16xBF16->FP32 lm_head via deep_gemm.bf16_gemm_nt on M890P.
 
-Guarded against Prefill and ``deep_gemm_exact4`` (which cannot coexist with
-``deep_gemm_route_a`` in the same process due to pybind11 type registration).
 Returns ``None`` whenever ineligible or unavailable so C++ falls back cleanly
 to ``cublas_gemm_bf16_bf16_fp32``.
 """
 
 import os
-import sys
 from typing import Optional
 
 import torch
 
 _UNPROBED = object()
-_ROUTE_A_BF16_GEMM_NT = _UNPROBED
+_BF16_GEMM_NT = _UNPROBED
 _M890P_DEVICE_CACHE = {}
 
 
@@ -29,33 +26,18 @@ def _is_m890p_device(device: torch.device) -> bool:
     return ok
 
 
-def _is_exact4_active() -> bool:
-    if "exact4" in os.environ.get("DSV4_PPU_DEEPGEMM_PACKAGE", "").lower():
-        return True
-    if "deep_gemm_exact4" in sys.modules:
-        return True
-    dg = sys.modules.get("deep_gemm")
-    if dg is not None:
-        for attr in ("__name__", "__file__", "__spec__"):
-            if "exact4" in str(getattr(dg, attr, "")).lower():
-                return True
-    return False
-
-
-def _load_route_a_bf16_gemm_nt():
-    global _ROUTE_A_BF16_GEMM_NT
-    if _ROUTE_A_BF16_GEMM_NT is not _UNPROBED:
-        return _ROUTE_A_BF16_GEMM_NT
-    if _is_exact4_active():
-        return None
+def _load_bf16_gemm_nt():
+    global _BF16_GEMM_NT
+    if _BF16_GEMM_NT is not _UNPROBED:
+        return _BF16_GEMM_NT
     try:
-        from deep_gemm_route_a import _C as route_a
+        import deep_gemm
 
-        fn = getattr(route_a, "bf16_gemm_nt", None)
-        _ROUTE_A_BF16_GEMM_NT = fn if callable(fn) else None
+        fn = getattr(deep_gemm, "bf16_gemm_nt", None)
+        _BF16_GEMM_NT = fn if callable(fn) else None
     except Exception:
-        _ROUTE_A_BF16_GEMM_NT = None
-    return _ROUTE_A_BF16_GEMM_NT
+        _BF16_GEMM_NT = None
+    return _BF16_GEMM_NT
 
 
 def bf16_lm_head_route_a(
@@ -65,8 +47,6 @@ def bf16_lm_head_route_a(
     if os.environ.get("DSV4_PPU_LM_HEAD_ROUTE_A", "1") == "0":
         return None
     if os.environ.get("ROLE_TYPE", "").upper() == "PREFILL":
-        return None
-    if _is_exact4_active():
         return None
     if (
         not hidden.is_cuda
@@ -94,7 +74,7 @@ def bf16_lm_head_route_a(
         return None
     if not _is_m890p_device(hidden.device):
         return None
-    fn = _load_route_a_bf16_gemm_nt()
+    fn = _load_bf16_gemm_nt()
     if fn is None:
         return None
     x = hidden if hidden.is_contiguous() else hidden.contiguous()

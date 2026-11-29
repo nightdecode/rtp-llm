@@ -432,6 +432,16 @@ class PpuFp8Linear(nn.Module):
                 profile=self._attn_gemm_profile,
             )
             if config is not None:
+                import deep_gemm
+
+                if getattr(deep_gemm, "_C", None) is not None:
+                    self._gemm(
+                        (x_fp8, x_scale),
+                        (self.weight, self.weight_scale),
+                        output,
+                        configs=config,
+                    )
+                    return
                 from deep_gemm.jit_kernels.gemm_fp8 import gemm_fp8_fp8_bf16_nt
 
                 gemm_fp8_fp8_bf16_nt(

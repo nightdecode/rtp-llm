@@ -45,17 +45,57 @@ def tensor_spans_overlap(a, b):
     return a0 < b1 and b0 < a1
 
 
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _sf_per_stage_size(block_mn: int, block_k: int) -> tuple[int, int]:
+    bpp = 2
+    smem_sf_k = _ceil_div(block_k, 32)
+    base_smem_sf_size = block_mn * smem_sf_k * bpp
+    if block_mn <= 64:
+        return base_smem_sf_size, 0
+    aiu_num_on_m = _ceil_div(block_mn, 64)
+    sf_padding_size = 16 * aiu_num_on_m * bpp
+    invalid_sf_element_size = 16 * bpp
+    return base_smem_sf_size + sf_padding_size, invalid_sf_element_size
+
+
+def _fp4_smem_config(
+    num_stages: int,
+    block_m: int,
+    block_n: int,
+    warp_m: int,
+    warp_n: int,
+    block_k: int = 128,
+    bpp: int = 1,
+) -> tuple[int, int, int]:
+    del warp_m, warp_n
+    swizzle_mode = 128
+    block_n_padding = 0
+    smem_size_d = block_m * (block_n + block_n_padding) * 2
+    smem_size_a = num_stages * block_m * block_k * bpp
+    smem_size_b = num_stages * block_n * block_k * bpp
+    smem_sfa_per_stage, invalid_sfa = _sf_per_stage_size(block_m, block_k)
+    smem_sfb_per_stage, invalid_sfb = _sf_per_stage_size(block_n, block_k)
+    smem_size_sfa = num_stages * smem_sfa_per_stage * bpp - invalid_sfa
+    smem_size_sfb = num_stages * smem_sfb_per_stage * bpp - invalid_sfb
+    smem_size = max(
+        smem_size_d, smem_size_a + smem_size_b + smem_size_sfa + smem_size_sfb
+    )
+    return smem_size, swizzle_mode, block_n_padding
+
+
 def _decode_tile_configs(gemm_tile, experts, hidden, inter, expected_m):
     if gemm_tile not in ("auto", "n128"):
         raise ValueError("PPU MoE GEMM tile must be auto or n128")
     if gemm_tile == "auto" or (experts, hidden, inter) != (32, 4096, 2048) or expected_m > 16:
         return None
-    from deep_gemm.jit_kernels.gemm_fp4 import get_smem_config_fp4
-    from deep_gemm.jit_kernels.utils import get_num_sms
+    import deep_gemm
 
     # A launch hint only: masked GEMMs still traverse every device-side count.
-    return (get_num_sms(), 32, 128, 128, 32, 64, 2,
-            get_smem_config_fp4(2, 32, 128, 32, 64, 128))
+    return (deep_gemm.get_num_sms(), 32, 128, 128, 32, 64, 2,
+            _fp4_smem_config(2, 32, 128, 32, 64, 128))
 
 
 def mxfp4_experts_masked(

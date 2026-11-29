@@ -4,8 +4,6 @@ The engine's DeepEP LL group dispatches E4M3 rows with one FP32 scale per
 token; both projections run DeepGEMM's FP8 x MXFP4 masked grouped GEMM on the
 checkpoint's MXFP4 experts. Activation scales are per token, so this path is
 W4A8 but not bit-exact with Route A's block-128 UE8M0 activation contract.
-The masked W4A8 GEMM is compiled into the isolated Route A extension
-(``deep_gemm_route_a._C``), which coexists with RTP's ``deep_gemm``.
 """
 
 import logging
@@ -70,14 +68,14 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
 
     def __init__(self, cfg, **kwargs):
         super().__init__(cfg, **kwargs)
-        from deep_gemm_route_a import _C as route_a
+        import deep_gemm
 
         if not all(
-            hasattr(route_a, name)
+            hasattr(deep_gemm, name)
             for name in ("m_grouped_gemm_fp8_fp4_bf16_nt_masked", "preprocess_weights_and_scales")
         ):
-            raise RuntimeError("DeepEP W4A8 requires Route A's masked FP8 x MXFP4 GEMM")
-        self._deep_gemm = route_a
+            raise RuntimeError("DeepEP W4A8 requires DeepGEMM's masked FP8 x MXFP4 GEMM")
+        self._deep_gemm = deep_gemm
         tile = os.environ.get("DSV4_PPU_W4A8_MOE_TILE", "adaptive")
         if tile not in ("adaptive", "decode", "highbs", "auto"):
             raise ValueError("DSV4_PPU_W4A8_MOE_TILE must be adaptive, decode, highbs, or auto")

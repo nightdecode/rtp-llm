@@ -1,8 +1,6 @@
-"""Verification tests for M890P Decode lm_head route_a accelerator and exact4 guards."""
+"""Verification tests for M890P Decode lm_head deep_gemm accelerator and guards."""
 
 import os
-import sys
-import types
 import unittest
 from unittest.mock import patch
 
@@ -12,19 +10,12 @@ from rtp_llm.models_py.kernels.ppu import ppu_lm_head
 
 
 class PpuLmHeadGuardTest(unittest.TestCase):
-    def test_prefill_and_exact4_guards_fall_back_without_importing_route_a(self):
+    def test_prefill_and_opt_out_guards_fall_back(self):
         hidden = torch.empty((8, 4096), dtype=torch.bfloat16)
         weight = torch.empty((128, 4096), dtype=torch.bfloat16)
         with patch.dict(os.environ, {"ROLE_TYPE": "PREFILL"}):
             self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
         with patch.dict(os.environ, {"DSV4_PPU_LM_HEAD_ROUTE_A": "0"}):
-            self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
-        with patch.dict(os.environ, {"DSV4_PPU_DEEPGEMM_PACKAGE": "deep_gemm_exact4"}):
-            self.assertTrue(ppu_lm_head._is_exact4_active())
-            self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
-        fake_exact4 = types.ModuleType("deep_gemm_exact4")
-        with patch.dict(sys.modules, {"deep_gemm": fake_exact4}):
-            self.assertTrue(ppu_lm_head._is_exact4_active())
             self.assertIsNone(ppu_lm_head.bf16_lm_head_route_a(hidden, weight))
 
 
@@ -34,9 +25,7 @@ class PpuLmHeadGuardTest(unittest.TestCase):
 )
 class PpuLmHeadM890PTest(unittest.TestCase):
     @torch.inference_mode()
-    def test_route_a_lm_head_parity(self):
-        if ppu_lm_head._is_exact4_active():
-            self.skipTest("exact4 active in this process")
+    def test_bf16_lm_head_parity(self):
         device = torch.device("cuda")
         torch.manual_seed(20261128)
         weight = torch.randn((129280, 4096), device=device, dtype=torch.bfloat16) * 0.02
@@ -51,7 +40,7 @@ class PpuLmHeadM890PTest(unittest.TestCase):
             if m >= 8:
                 self.assertTrue(
                     torch.equal(got.view(torch.uint8), ref.view(torch.uint8)),
-                    f"lm_head route_a not bit-exact at M={m}",
+                    f"lm_head bf16_gemm_nt not bit-exact at M={m}",
                 )
             else:
                 self.assertLessEqual(float((got - ref).abs().max()), 1e-4)

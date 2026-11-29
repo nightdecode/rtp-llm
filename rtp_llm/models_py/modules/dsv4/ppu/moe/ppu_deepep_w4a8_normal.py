@@ -92,18 +92,13 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
         if self._layout not in ("nopad", "masked"):
             raise ValueError("DSV4_PPU_PREFILL_EP_LAYOUT must be nopad or masked")
         if self._layout == "masked":
-            if os.environ.get("DSV4_PPU_DEEPGEMM_PACKAGE", "").strip() == "deep_gemm_exact4":
-                raise RuntimeError(
-                    "masked Prefill EP imports deep_gemm_route_a, which conflicts "
-                    "with DSV4_PPU_DEEPGEMM_PACKAGE=deep_gemm_exact4; use layout=nopad"
-                )
-            from deep_gemm_route_a import _C as route_a
+            import deep_gemm
 
             if not all(
-                hasattr(route_a, name)
+                hasattr(deep_gemm, name)
                 for name in ("m_grouped_gemm_fp8_fp4_bf16_nt_masked", "preprocess_weights_and_scales")
             ):
-                raise RuntimeError("masked Prefill EP requires Route A's masked FP8 x MXFP4 GEMM")
+                raise RuntimeError("masked Prefill EP requires DeepGEMM's masked FP8 x MXFP4 GEMM")
             if self._gemm_cfg is not None or self._gemm_exec != "fused":
                 raise ValueError("masked Prefill EP takes no nopad GEMM knobs")
 
@@ -112,14 +107,14 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
             from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_deepep_fp4 import (
                 take_raw_routed_mxfp4_weights,
             )
-            from deep_gemm_route_a import _C as route_a
+            import deep_gemm
 
             w13, s13, w2, s2 = take_raw_routed_mxfp4_weights(self.cfg, layer_weights)
-            mode = route_a.PreprocessMode.W4A8_MXFP4_MMA
-            self._w13_masked = route_a.preprocess_weights_and_scales(
+            mode = deep_gemm.PreprocessMode.W4A8_MXFP4_MMA
+            self._w13_masked = deep_gemm.preprocess_weights_and_scales(
                 mode, False, w13, s13.view(torch.uint8)
             )
-            self._w2_masked = route_a.preprocess_weights_and_scales(
+            self._w2_masked = deep_gemm.preprocess_weights_and_scales(
                 mode, False, w2, s2.view(torch.uint8)
             )
             return

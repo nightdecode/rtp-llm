@@ -266,7 +266,7 @@ class MegaMoEContractTest(unittest.TestCase):
                         set(exact.call_args.kwargs), {"resources", "module_name"}
                     )
                     self.assertEqual(
-                        exact.call_args.kwargs["module_name"], "deep_gemm_route_a"
+                        exact.call_args.kwargs["module_name"], "deep_gemm"
                     )
                     fallback.assert_not_called()
                 else:
@@ -292,7 +292,7 @@ class MegaMoEContractTest(unittest.TestCase):
         ):
             strategy = provider._build_moe_strategy(self.cfg)
         self.assertIsInstance(strategy, PpuMegaMoEW4A8Strategy)
-        self.assertEqual(w4a8.call_args.kwargs["module_name"], "deep_gemm_route_a")
+        self.assertEqual(w4a8.call_args.kwargs["module_name"], "deep_gemm")
         self.assertNotIn("max_tokens", w4a8.call_args.kwargs)
         routea.assert_not_called()
         legacy.assert_not_called()
@@ -309,7 +309,7 @@ class MegaMoEContractTest(unittest.TestCase):
         ):
             strategy = provider._build_moe_strategy(self.cfg)
         self.assertIsInstance(strategy, PpuMegaMoEFP8Strategy)
-        self.assertEqual(routea.call_args.kwargs["module_name"], "deep_gemm_route_a")
+        self.assertEqual(routea.call_args.kwargs["module_name"], "deep_gemm")
         w4a8.assert_not_called()
         legacy.assert_not_called()
         with (
@@ -527,7 +527,7 @@ class MegaMoEContractTest(unittest.TestCase):
         self.assertEqual(a._moe_backend, "megamoe")
         self.assertEqual(b._moe_backend, "deepep")
         self.assertEqual(a._mega_module_name, "deep_gemm_mega")
-        self.assertEqual(a._mega_fp8_module_name, "deep_gemm_route_a")
+        self.assertEqual(a._mega_fp8_module_name, "deep_gemm")
         c = PpuDecodeProvider(
             {**DECODE_EXECUTION_OPTIONS, "DSV4_PPU_DECODE_MOE_BACKEND": "megamoe"}
         )
@@ -537,10 +537,10 @@ class MegaMoEContractTest(unittest.TestCase):
                 {
                     **DECODE_EXECUTION_OPTIONS,
                     "DSV4_PPU_DECODE_MOE_BACKEND": "megamoe",
-                    "DSV4_PPU_MEGAMOE_PACKAGE": "deep_gemm_route_a",
+                    "DSV4_PPU_MEGAMOE_PACKAGE": "deep_gemm",
                 }
             )
-        with self.assertRaisesRegex(ValueError, "must be deepep or megamoe"):
+        with self.assertRaisesRegex(ValueError, "must be deepep, deepep_w4a8 or megamoe"):
             PpuDecodeProvider({**options, "DSV4_PPU_DECODE_MOE_BACKEND": "typo"})
 
     def test_megamoe_mode_is_snapshotted_and_validated(self):

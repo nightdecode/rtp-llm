@@ -856,9 +856,6 @@ torch::Tensor execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor
     if (asciiLower(std::getenv("ROLE_TYPE")) == "prefill") {
         return torch::Tensor();
     }
-    if (asciiLower(std::getenv("DSV4_PPU_DEEPGEMM_PACKAGE")).find("exact4") != std::string::npos) {
-        return torch::Tensor();
-    }
     if (!Py_IsInitialized() || !hidden.is_cuda() || !weight.is_cuda() || hidden.dim() != 2 || weight.dim() != 2
         || hidden.scalar_type() != torch::kBFloat16 || weight.scalar_type() != torch::kBFloat16
         || !weight.is_contiguous()) {

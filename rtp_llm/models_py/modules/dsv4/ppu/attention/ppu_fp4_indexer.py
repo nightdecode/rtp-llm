@@ -181,6 +181,7 @@ class PpuFP4Indexer(IndexerFP8):
         if not callable(getattr(deep_gemm, "fp8_fp4_mqa_logits", None)):
             raise RuntimeError("PPU DeepGEMM FP4 MQA is required")
         self._score = deep_gemm.fp8_fp4_mqa_logits
+        self._score_precompiled = getattr(deep_gemm, "_C", None) is not None
         self.weights_proj = (
             layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
         )
@@ -274,15 +275,25 @@ class PpuFP4Indexer(IndexerFP8):
                     local_ks = meta.ks[start:end] - k_begin
                     local_ke = meta.ke[start:end] - k_begin
                     with record_function_range("dsv4.ppu.fp4.indexer.score"):
-                        logits = self._score(
-                            (q[start:end], qs[start:end]),
-                            (request_k, request_k_scale),
-                            weights[start:end],
-                            local_ks,
-                            local_ke,
-                            clean_logits=False,
-                            logits_dtype=torch.bfloat16,
-                        )
+                        if self._score_precompiled:
+                            logits = self._score(
+                                (q[start:end], qs[start:end].squeeze(-1)),
+                                (request_k, request_k_scale.squeeze(-1)),
+                                weights[start:end].to(torch.bfloat16),
+                                local_ks,
+                                local_ke,
+                                int(k_end - k_begin),
+                            )
+                        else:
+                            logits = self._score(
+                                (q[start:end], qs[start:end]),
+                                (request_k, request_k_scale),
+                                weights[start:end],
+                                local_ks,
+                                local_ke,
+                                clean_logits=False,
+                                logits_dtype=torch.bfloat16,
+                            )
                     with record_function_range("dsv4.ppu.fp4.indexer.topk"):
                         topk_bf16(logits, local_ks, local_ke, out[start:end])
                     del logits

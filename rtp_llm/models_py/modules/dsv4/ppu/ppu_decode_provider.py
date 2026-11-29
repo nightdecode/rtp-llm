@@ -202,7 +202,7 @@ class PpuDecodeProvider(PpuModuleProvider):
                 )
         self._mega_resources = None
         self._mega_module_name = "deep_gemm_mega"
-        self._mega_fp8_module_name = "deep_gemm_route_a"
+        self._mega_fp8_module_name = "deep_gemm"
         if self._moe_backend == "megamoe":
             package = self.execution_options.get(
                 "DSV4_PPU_MEGAMOE_PACKAGE", self._mega_module_name

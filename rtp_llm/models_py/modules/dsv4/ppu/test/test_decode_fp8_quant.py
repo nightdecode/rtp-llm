@@ -71,7 +71,7 @@ class DecodeFp8PolicyTest(unittest.TestCase):
 class DecodeFp8GraphTest(unittest.TestCase):
     @torch.inference_mode()
     def test_column_graph_matches_row_quantization_and_dense_gemm(self):
-        from deep_gemm.jit_kernels.utils import get_col_major_tma_aligned_tensor
+        from deep_gemm import get_col_major_tma_aligned_tensor
 
         torch.manual_seed(890419)
         weight = torch.randn((1024, 4096), device="cuda").to(torch.float8_e4m3fn)

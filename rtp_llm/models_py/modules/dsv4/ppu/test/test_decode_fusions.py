@@ -232,7 +232,7 @@ class DecodeFusionsTest(unittest.TestCase):
 
     @torch.inference_mode()
     def test_inverse_rope_consumer_scale_layout(self):
-        from deep_gemm.jit_kernels.utils import get_col_major_tma_aligned_tensor
+        from deep_gemm import get_col_major_tma_aligned_tensor
 
         for m in (1, 3, 8, 17, 32, 127):
             for groups in (1, 2, 4, 8):

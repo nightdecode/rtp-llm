@@ -1,5 +1,7 @@
 """Launch geometry must not change engine dispatch capacity or route width."""
 
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,13 +23,14 @@ class DecodeMoeHintTest(unittest.TestCase):
         self.assertIsNone(_decode_tile_configs("n128", 32, 4096, 4096, 8))
         with self.assertRaisesRegex(ValueError, "GEMM tile"):
             _decode_tile_configs("unknown", 32, 4096, 2048, 8)
-        with patch("deep_gemm.jit_kernels.utils.get_num_sms", return_value=64), patch(
-            "deep_gemm.jit_kernels.gemm_fp4.get_smem_config_fp4", return_value=(1, 2, 3)
-        ) as smem:
+        fake_dg = types.ModuleType("deep_gemm")
+        fake_dg.get_num_sms = lambda: 64
+        with patch.dict(sys.modules, {"deep_gemm": fake_dg}):
             for hint in (1, 8, 16):
-                self.assertEqual(_decode_tile_configs("n128", 32, 4096, 2048, hint),
-                                 (64, 32, 128, 128, 32, 64, 2, (1, 2, 3)))
-            smem.assert_called_with(2, 32, 128, 32, 64, 128)
+                self.assertEqual(
+                    _decode_tile_configs("n128", 32, 4096, 2048, hint),
+                    (64, 32, 128, 128, 32, 64, 2, (43616, 128, 0)),
+                )
 
     def test_instance_policy_preserves_dispatch_contract(self):
         cfg = MoeCfg(

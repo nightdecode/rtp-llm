@@ -41,7 +41,7 @@ __return_code = 0;
 
 
 def fused_permute(a: torch.Tensor, sfa: torch.Tensor):
-    from deep_gemm.jit_kernels.tuner import jit_tuner
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
 
     if (
         a.device != sfa.device
@@ -145,7 +145,7 @@ def fused_permute(a: torch.Tensor, sfa: torch.Tensor):
     global permute_includes, permute_template
     args = (a, out_a, sfa, out_sfa, dim0, dim2_a_bytes, torch.cuda.current_stream())
     ElementA = "cutlass::float_e4m3_t" if a.dtype == torch.float8_e4m3fn else "int8_t"
-    runtime = jit_tuner.compile_and_tune(
+    runtime = compile_and_load(
         name="rtp_sglang_fused_permute_v1_" + ElementA,
         keys={
             "VEC_SIZE": 16,
@@ -158,7 +158,6 @@ def fused_permute(a: torch.Tensor, sfa: torch.Tensor):
             "D1_TILE": d1_tile,
             "USE_FAST_PATH": "true" if use_fast_path else "false",
         },
-        space=(),
         includes=permute_includes,
         arg_defs=(
             ("src_a", a.dtype),
@@ -170,8 +169,8 @@ def fused_permute(a: torch.Tensor, sfa: torch.Tensor):
             ("stream", torch.cuda.Stream),
         ),
         template=permute_template,
-        args=args,
-        jit_include_dir="actlize_v1.0.0",
+        compiler="hgcc",
+        include_deep_gemm_actlize=True,
     )
     runtime(*args)
 

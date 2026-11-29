@@ -73,12 +73,31 @@ _HIGH_BS_TILES = {
 }
 
 
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _fp8_smem_config(
+    num_stages: int, k: int, block_m: int, block_n: int, block_k: int = 128
+) -> tuple[int, int, int]:
+    """Compute (smem_size, swizzle_mode, block_n_padding) for PPU FP8 GEMM."""
+    swizzle_mode = 128
+    block_n_padding = 0
+    smem_size_d = block_m * (block_n + block_n_padding) * 2
+    smem_size_a = num_stages * block_m * block_k
+    smem_size_b = num_stages * block_n * block_k
+    smem_scales_a_per_stage = block_m * 4
+    smem_scales_b = _ceil_div(k, block_k) * 4
+    smem_size = max(smem_size_d, smem_size_a + smem_size_b)
+    smem_size += num_stages * smem_scales_a_per_stage
+    smem_size += _ceil_div(smem_scales_b * (1 if block_k % block_n == 0 else 2), 8) * 8
+    return smem_size, swizzle_mode, block_n_padding
+
+
 @lru_cache(maxsize=None)
 def _config(tile, k, sms):
-    from deep_gemm.jit_kernels.gemm_fp8 import get_smem_config
-
     bm, bn, wm, wn, stages = tile
-    return sms, bm, bn, 128, wm, wn, stages, get_smem_config(stages, k, bm, bn)
+    return sms, bm, bn, 128, wm, wn, stages, _fp8_smem_config(stages, k, bm, bn)
 
 
 def decode_attention_gemm_config(
@@ -106,9 +125,9 @@ def decode_attention_gemm_config(
         tile = (16, 64, 16, 16, 4)
     if tile is None:
         return None
-    from deep_gemm.jit_kernels.utils import get_num_sms
+    import deep_gemm
 
-    sms = get_num_sms()
+    sms = deep_gemm.get_num_sms()
     if sms != 39:
         return None
     return _config(tile, k, sms)

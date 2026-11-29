@@ -60,6 +60,15 @@ def _require_device(index: int) -> None:
     )
 
 
+def _native_deterministic_hc_gemm():
+    import deep_gemm
+
+    if getattr(deep_gemm, "_C", None) is None:
+        return None
+    fn = getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)
+    return fn if callable(fn) else None
+
+
 def tf32_hc_prenorm_gemm(x, weight, out, sqrsum, requested_splits=None):
     """Fill the existing single-plane FP32 output ABI on the current stream.
 
@@ -81,6 +90,12 @@ def tf32_hc_prenorm_gemm(x, weight, out, sqrsum, requested_splits=None):
     storage = [t.untyped_storage().data_ptr() for t in tensors]
     if len(set(storage)) != len(storage):
         raise ValueError("HC input, weight and outputs must not alias")
+    native = _native_deterministic_hc_gemm()
+    if native is not None:
+        # DeepGEMM 1.1.0+ uses a deterministic internal split-K workspace
+        # reduction (no atomicAdd) and fills the single-plane outputs directly.
+        native(x, weight, out[0], sqrsum[0])
+        return out
     partials, squares = _launch_partials(x, weight, config)
     torch.sum(partials, dim=0, out=out[0])
     torch.sum(squares, dim=0, out=sqrsum[0])
@@ -111,8 +126,16 @@ def _check_inputs(x, weight):
 
 
 def tf32_hc_prenorm_partials(x, weight):
-    """Expose existing split planes for consumers with their own reduction."""
-    return _launch_partials(x, weight, _check_inputs(x, weight))
+    """Expose split planes for consumers with their own reduction."""
+    config = _check_inputs(x, weight)
+    native = _native_deterministic_hc_gemm()
+    if native is not None:
+        m, n = x.shape[0], weight.shape[0]
+        partials = torch.empty((1, m, n), dtype=torch.float32, device=x.device)
+        squares = torch.empty((1, m), dtype=torch.float32, device=x.device)
+        native(x, weight, partials[0], squares[0])
+        return partials, squares
+    return _launch_partials(x, weight, config)
 
 
 def _launch_partials(x, weight, config):

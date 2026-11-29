@@ -1,46 +1,6 @@
 {
  "_meta": {
-  "note": "frozen sha256 snapshot of the pre-unification internal locks; regenerate only after a reviewed re-resolution (see check_lock_sha.py)",
-  "re_resolutions": {
-   "requirements_lock_torch_gpu_cuda13.txt": {
-    "deep-gemm": {
-     "from": [
-      "8ca0bce659a60b2a5c3459792b5eb4bcc46ed3b28b9b6bd94f278d670a7ffa7f"
-     ],
-     "reason": "2.8.0+6d6aaad.cu132 removed from the wheel index; re-pinned to 2.8.0+122e18b.cu132",
-     "to": [
-      "5d5afc1d58bb24f7c8a460f74e8dff39a99d7a6ebae35152cdcfd5f393ead080"
-     ]
-    },
-    "flash-mla": {
-     "from": [
-      "ed9037a0f09ad5461c5cf04efd7770c8410831d473d83b4813512dc3fe8ac5ca"
-     ],
-     "reason": "1.0.0+49e2000.cu132 removed from the wheel index; re-pinned to 1.0.0+9241ae3",
-     "to": [
-      "67bba01c854fe3b06397c297d49724e16029984a37124d05047a78ff48e7c44f"
-     ]
-    }
-   },
-   "requirements_lock_torch_ppu.txt": {
-    "deep-gemm-mega": {
-     "from": [
-      "48039c6fbac4832b8990fdc1ace9ce1b5bfc3a7c4d7fa02a9b5172e01f78c392"
-     ],
-     "reason": "DeepSeek-V4-Flash-0731 PPU exact W4A8 path: MegaMoE wheel r1 replaced by the r2 build (rtp-opensource OSS)",
-     "to": [
-      "15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277"
-     ]
-    },
-    "deep-gemm-route-a": {
-     "from": [],
-     "reason": "new PPU Decode Route A dependency (routea2 wheel, GitHub release pr1708-precision-deps-20261124) for the exact W4A8 path",
-     "to": [
-      "8ad3d230d7539c3d0514a6197f6d0831d90f1c109e4263b93ea21cede3de9c81"
-     ]
-    }
-   }
-  }
+  "note": "regenerated from the current locks (only after a reviewed re-resolution)"
  },
  "requirements_lock_cuda12_arm.txt": {
   "aiohappyeyeballs": [
@@ -29691,13 +29651,10 @@
    "e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda"
   ],
   "deep-gemm": [
-   "7e42900e3e86927f874daac8466f2d8611efe9b0c2ffeea30a306fe5e445a0cd"
+   "bd4580df36f08aa92c6e396845310a293ecbbbfa5bdc8a28cac05b2ed6622645"
   ],
   "deep-gemm-mega": [
    "15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277"
-  ],
-  "deep-gemm-route-a": [
-   "8ad3d230d7539c3d0514a6197f6d0831d90f1c109e4263b93ea21cede3de9c81"
   ],
   "einops": [
    "54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193",

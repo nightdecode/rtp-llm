@@ -94,12 +94,11 @@ def try_cuda_hc_post_sum(
     if runtime is None:
         if torch.cuda.is_current_stream_capturing():
             return False
-        from deep_gemm.jit_kernels.tuner import jit_tuner
+        from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
 
-        runtime = jit_tuner.compile_and_tune(
+        runtime = compile_and_load(
             name="rtp_dsv4_hc_post_sum_uint4_v1",
             keys={"FUSE_SUM": "true" if key else "false"},
-            space=(),
             includes=_CUH_INCLUDE,
             arg_defs=(
                 ("routed", torch.bfloat16),
@@ -112,8 +111,7 @@ def try_cuda_hc_post_sum(
                 ("stream", torch.cuda.Stream),
             ),
             template=_POST_SUM_TEMPLATE,
-            args=args,
-            jit_include_dir="actlize_v1.0.0",
+            compiler="nvcc",
         )
         _POST_SUM_CACHE[key] = runtime
     runtime(*args)
@@ -214,15 +212,14 @@ def try_cuda_pre_norm_quant(
     if runtime is None:
         if torch.cuda.is_current_stream_capturing():
             return False
-        from deep_gemm.jit_kernels.tuner import jit_tuner
+        from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
 
-        runtime = jit_tuner.compile_and_tune(
+        runtime = compile_and_load(
             name="rtp_dsv4_hc_pre_norm_quant_splitcta_v1",
             keys={
                 "COL_SCALES": "true" if key[0] else "false",
                 "UE8M0": "true" if key[1] else "false",
             },
-            space=(),
             includes=_CUH_INCLUDE,
             arg_defs=(
                 ("partials", torch.float32),
@@ -245,8 +242,7 @@ def try_cuda_pre_norm_quant(
                 ("stream", torch.cuda.Stream),
             ),
             template=_PRE_NORM_QUANT_TEMPLATE,
-            args=args,
-            jit_include_dir="actlize_v1.0.0",
+            compiler="nvcc",
         )
         _PRE_NORM_QUANT_CACHE[key] = runtime
     runtime(*args)

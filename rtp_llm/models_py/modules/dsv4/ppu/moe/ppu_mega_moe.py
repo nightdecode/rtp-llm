@@ -564,8 +564,8 @@ class PpuMegaMoEFP8Strategy(PpuDeepEPFP4Strategy):
         )
 
     @classmethod
-    def package_is_available(cls, module_name="deep_gemm_route_a"):
-        if module_name != "deep_gemm_route_a":
+    def package_is_available(cls, module_name="deep_gemm"):
+        if module_name != "deep_gemm":
             return False
         try:
             module = importlib.import_module(module_name)
@@ -573,12 +573,12 @@ class PpuMegaMoEFP8Strategy(PpuDeepEPFP4Strategy):
             return False
         return cls.package_has_exact_capability(module)
 
-    def __init__(self, cfg, *, resources, module_name="deep_gemm_route_a", **kwargs):
+    def __init__(self, cfg, *, resources, module_name="deep_gemm", **kwargs):
         if kwargs:
             raise TypeError(f"Unexpected exact MegaMoE options: {sorted(kwargs)}")
         super().__init__(cfg, output_dtype=torch.float32)
-        if module_name != "deep_gemm_route_a":
-            raise ValueError("Exact MegaMoE package must be isolated Route A")
+        if module_name != "deep_gemm":
+            raise ValueError("Exact MegaMoE package must be deep_gemm")
         self._mega = importlib.import_module(module_name)
         if not self.package_has_exact_capability(self._mega):
             raise RuntimeError("MegaMoE package lacks the exact FP8/FP32 capability")
@@ -705,8 +705,8 @@ class PpuMegaMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         )
 
     @classmethod
-    def package_is_available(cls, module_name="deep_gemm_route_a"):
-        if module_name != "deep_gemm_route_a":
+    def package_is_available(cls, module_name="deep_gemm"):
+        if module_name != "deep_gemm":
             return False
         try:
             module = importlib.import_module(module_name)
@@ -719,15 +719,15 @@ class PpuMegaMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         cfg,
         *,
         resources,
-        module_name="deep_gemm_route_a",
+        module_name="deep_gemm",
         max_tokens=None,
         **kwargs,
     ):
         if kwargs:
             raise TypeError(f"Unexpected exact W4A8 options: {sorted(kwargs)}")
         super().__init__(cfg, output_dtype=torch.float32)
-        if module_name != "deep_gemm_route_a":
-            raise ValueError("Exact W4A8 package must be the isolated Route A build")
+        if module_name != "deep_gemm":
+            raise ValueError("Exact W4A8 package must be deep_gemm")
         self._mega = importlib.import_module(module_name)
         if not self.package_has_exact_capability(self._mega):
             raise RuntimeError("MegaMoE package lacks the exact W4A8/FP32 capability")

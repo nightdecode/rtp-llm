@@ -3,8 +3,6 @@
 DeepEP delivers E4M3 rows with one FP32 scale per token. Both projections use
 DeepGEMM's FP8 x MXFP4 masked grouped GEMM (W4A8_MXFP4_MMA weights), and the
 SwiGLU between them requantizes each valid row to E4M3 with one FP32 scale.
-The GEMM comes from the isolated Route A DeepGEMM extension
-(``deep_gemm_route_a._C``), which already coexists with RTP's ``deep_gemm``.
 """
 
 import os
@@ -176,7 +174,7 @@ def w4a8_experts_masked(
     [E, M, I] E4M3, hidden_scale [E, M, 1] FP32) so no per-call allocation is
     needed, e.g. on a side stream inside CUDA Graph capture.
     """
-    from deep_gemm_route_a import _C as route_a
+    import deep_gemm
 
     x, scale = expert_x
     w13, s13, inv13 = weight13
@@ -193,13 +191,13 @@ def w4a8_experts_masked(
         if gate_up.shape != (e, m, 2 * inter) or hidden_payload.shape != (e, m, inter):
             raise ValueError("W4A8 workspace does not match the dispatched expert rows")
         hidden_out = (hidden_payload, hidden_scale)
-    route_a.m_grouped_gemm_fp8_fp4_bf16_nt_masked(
+    deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_masked(
         (x, scale), (w13, s13), gate_up, counts, expected_m, inv_scale=inv13, **kwargs
     )
     hidden = swiglu_masked_token_fp8(gate_up, counts, swiglu_limit, out=hidden_out)
     if out is None:
         out = torch.empty((e, m, d), dtype=torch.bfloat16, device=x.device)
-    route_a.m_grouped_gemm_fp8_fp4_bf16_nt_masked(
+    deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_masked(
         hidden, (w2, s2), out, counts, expected_m, inv_scale=inv2, **kwargs
     )
     return out
