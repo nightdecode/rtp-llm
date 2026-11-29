@@ -976,6 +976,43 @@ def _get_startup_real_warmup_max_new_tokens() -> int:
     return STARTUP_REAL_WARMUP_MAX_NEW_TOKENS
 
 
+def _build_startup_real_warmup_token_ids(
+    request_token_len: int, vocab_size: int = 0
+):
+    """Build deterministic startup warmup tokens without collapsing MoE routing.
+
+    Repeating a single token ID collapses hash-routed and learned MoE experts
+    onto a tiny subset of experts, missing grouped-GEMM tile buckets during
+    startup warmup. Generate a deterministic pseudo-random sequence within a
+    safe non-special vocab range unless explicitly disabled.
+    """
+    import torch
+
+    if request_token_len <= 0:
+        return torch.empty((0,), dtype=torch.int32)
+    if os.environ.get("DSV4_STARTUP_REAL_WARMUP_DIVERSE_TOKENS", "1") == "0":
+        return torch.full(
+            (request_token_len,),
+            STARTUP_REAL_WARMUP_TOKEN_ID,
+            dtype=torch.int32,
+        )
+    low = STARTUP_REAL_WARMUP_TOKEN_ID
+    upper = 32000
+    if int(vocab_size or 0) > low + 100:
+        upper = min(upper, int(vocab_size) - 100)
+    if upper <= low + 1:
+        return torch.full(
+            (request_token_len,),
+            STARTUP_REAL_WARMUP_TOKEN_ID,
+            dtype=torch.int32,
+        )
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(20261130 + int(request_token_len))
+    return torch.randint(
+        low, upper, (request_token_len,), generator=generator, dtype=torch.int32
+    )
+
+
 def _get_startup_real_warmup_timeout_s() -> float:
     timeout_s = float(
         os.environ.get(
@@ -1061,12 +1098,14 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs):
                     aux_info=True,
                     timeout_ms=timeout_ms,
                 )
+                vocab_size = int(
+                    getattr(getattr(py_env_configs, "model_args", None), "vocab_size", 0)
+                    or 0
+                )
                 generate_input = GenerateInput(
                     request_id=request_id,
-                    token_ids=torch.full(
-                        (request_token_len,),
-                        STARTUP_REAL_WARMUP_TOKEN_ID,
-                        dtype=torch.int32,
+                    token_ids=_build_startup_real_warmup_token_ids(
+                        request_token_len, vocab_size=vocab_size
                     ),
                     mm_inputs=[],
                     generate_config=generate_config,

@@ -350,6 +350,16 @@ class DeepSeekV4Model(_BaseDeepSeekV4Model):
         # discard it.  Default impl is a no-op.
         self._load_extra_weights(self.weight)
 
+        # Retain a temporary reference to lm_head for Decode BF16 DeepGEMM
+        # warmup (no extra HBM allocation), then release right after warmup.
+        from rtp_llm.utils.model_weight import W
+
+        _warmup_lm_head_weight = (
+            self.weight.global_weights.get(W.lm_head)
+            if self._is_decode_role and hasattr(self.weight, "global_weights")
+            else None
+        )
+
         # Drop the ModelWeights wrapper — per-tensor refs are now held
         # only by the V4Transformer modules (or were popped during
         # MoE._setup_mega_moe / per-expert routed init).
@@ -555,6 +565,7 @@ class DeepSeekV4Model(_BaseDeepSeekV4Model):
                     warmup_fp8_mqa_logits_jit,
                     warmup_mhc_head_fused_jit,
                     warmup_mhc_prenorm_gemm_jit,
+                    warmup_ppu_dsv4_extra_jit,
                     warmup_prefill_cp_metadata_jit,
                 )
 
@@ -705,12 +716,25 @@ class DeepSeekV4Model(_BaseDeepSeekV4Model):
                 warmup_fp8_mqa_logits_jit(
                     _fp8_mqa_logits_shapes,
                     device=_jit_device,
+                    is_decode_role=self._is_decode_role,
                 )
+                warmup_ppu_dsv4_extra_jit(
+                    self,
+                    max_m=_dense_gemm_max_m,
+                    is_decode_role=self._is_decode_role,
+                    device=_jit_device,
+                    lm_head_weight=_warmup_lm_head_weight,
+                )
+                _warmup_lm_head_weight = None
                 logging.info("[DeepSeekV4Model] kernel JIT prewarm done")
             except Exception:
                 logging.exception("[DeepSeekV4Model] kernel JIT prewarm failed")
                 raise
+            finally:
+                _warmup_lm_head_weight = None
             _torch.cuda.synchronize()
+        else:
+            _warmup_lm_head_weight = None
 
         self._bind_runtime_buffers(torch.device(device_str))
         logging.info(

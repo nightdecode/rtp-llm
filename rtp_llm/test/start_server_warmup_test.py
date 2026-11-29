@@ -148,6 +148,37 @@ class StartupRealWarmupTest(unittest.TestCase):
             1048568,
         )
 
+    def test_startup_real_warmup_token_ids_are_deterministic_and_diverse(self):
+        import torch
+
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop("DSV4_STARTUP_REAL_WARMUP_DIVERSE_TOKENS", None)
+            toks_a = start_server._build_startup_real_warmup_token_ids(
+                1024, vocab_size=129280
+            )
+            toks_b = start_server._build_startup_real_warmup_token_ids(
+                1024, vocab_size=129280
+            )
+            self.assertEqual(toks_a.dtype, torch.int32)
+            self.assertEqual(tuple(toks_a.shape), (1024,))
+            self.assertTrue(torch.equal(toks_a, toks_b))
+            self.assertGreater(int(torch.unique(toks_a).numel()), 100)
+            self.assertGreaterEqual(int(toks_a.min()), start_server.STARTUP_REAL_WARMUP_TOKEN_ID)
+            self.assertLess(int(toks_a.max()), 32000)
+
+        with patch.dict("os.environ", {"DSV4_STARTUP_REAL_WARMUP_DIVERSE_TOKENS": "0"}):
+            legacy = start_server._build_startup_real_warmup_token_ids(
+                64, vocab_size=129280
+            )
+            self.assertEqual(int(torch.unique(legacy).numel()), 1)
+            self.assertEqual(int(legacy[0]), start_server.STARTUP_REAL_WARMUP_TOKEN_ID)
+
+        empty = start_server._build_startup_real_warmup_token_ids(0)
+        self.assertEqual(tuple(empty.shape), (0,))
+        self.assertEqual(empty.dtype, torch.int32)
+
 
 if __name__ == "__main__":
     unittest.main()

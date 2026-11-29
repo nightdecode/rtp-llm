@@ -1376,6 +1376,140 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
                 device=torch.device("cpu"),
             )
 
+    def test_ppu_collectors_and_m_grid_cover_ppu_modules(self):
+        root = nn.Module()
+        PpuFp8Linear = _module_type(
+            "PpuFp8Linear",
+            {
+                "n": 4096,
+                "k": 12288,
+                "weight": torch.empty((4096, 12288), dtype=torch.int8),
+                "weight_scale": torch.empty((32, 96), dtype=torch.float32),
+                "quantization": "auto",
+                "_decode_attention_gemm": False,
+            },
+        )
+        PpuFp8LinearColAttn = _module_type(
+            "PpuFp8Linear",
+            {
+                "n": 512,
+                "k": 4096,
+                "weight": torch.empty((512, 4096), dtype=torch.int8),
+                "weight_scale": torch.empty((4, 32), dtype=torch.float32),
+                "quantization": "v2_column",
+                "_decode_attention_gemm": True,
+            },
+        )
+        PpuWoAEnabled = _module_type(
+            "PpuWoAFp8Linear",
+            {
+                "sglang_layout": True,
+                "quantization": "v2_row",
+                "fuse_inverse_rope_quant": True,
+                "groups": 8,
+                "rank": 512,
+                "k_local": 512,
+                "weight": torch.empty((8, 512, 512), dtype=torch.int8),
+                "weight_scale": torch.empty((8, 4, 4), dtype=torch.float32),
+            },
+        )
+        PpuWoADisabled = _module_type(
+            "PpuWoAFp8Linear",
+            {
+                "sglang_layout": True,
+                "quantization": "v2_row",
+                "fuse_inverse_rope_quant": False,
+                "groups": 4,
+                "rank": 512,
+                "k_local": 512,
+                "weight": torch.empty((4, 512, 512), dtype=torch.int8),
+                "weight_scale": torch.empty((4, 4, 4), dtype=torch.float32),
+            },
+        )
+        PpuHCUnit = _module_type(
+            "PpuHCUnit",
+            {
+                "fn": torch.empty((24, 16384), dtype=torch.float32),
+                "base": torch.empty((24,), dtype=torch.float32),
+                "scale": torch.empty((3,), dtype=torch.float32),
+                "dim": 4096,
+                "hc_mult": 4,
+                "norm_eps": 1.0e-6,
+                "hc_eps": 1.0e-6,
+                "hc_sinkhorn_iters": 20,
+            },
+        )
+        PpuFP4Indexer = _module_type(
+            "PpuFP4Indexer",
+            {"n_heads": 64, "head_dim": 128},
+        )
+        PpuNormalMoe = _module_type("PpuDeepEPW4A8NormalStrategy", {})
+        PpuDecodeMoe = _module_type("PpuDeepEPW4A8Strategy", {})
+        PpuDecodeHcHead = _module_type("PpuDecodeHCHead", {})
+
+        root.add_module("wo_b", PpuFp8Linear())
+        root.add_module("wq_b", PpuFp8LinearColAttn())
+        root.add_module("wo_a_on", PpuWoAEnabled())
+        root.add_module("wo_a_off", PpuWoADisabled())
+        root.add_module("hc", PpuHCUnit())
+        root.add_module("idx", PpuFP4Indexer())
+        root.add_module("pf_moe", PpuNormalMoe())
+        root.add_module("dec_moe", PpuDecodeMoe())
+        root.add_module("dec_hc_head", PpuDecodeHcHead())
+
+        dense = _collect_dsv4_dense_gemm_shapes(root)
+        self.assertEqual(
+            sorted(dense.keys()),
+            [
+                ("ppu_fp8_col_attn", 512, 4096),
+                ("ppu_fp8_row", 4096, 12288),
+            ],
+        )
+        wo_a = _collect_dsv4_batched_fp8_einsum_shapes(root)
+        self.assertEqual(sorted(wo_a.keys()), [(8, 512, 512)])
+        self.assertTrue(wo_a[(8, 512, 512)]["is_ppu"])
+
+        mhc = _collect_dsv4_mhc_prenorm_shapes(root)
+        self.assertEqual(sorted(mhc.keys()), [(24, 16384)])
+        self.assertTrue(mhc[(24, 16384)]["is_ppu"])
+
+        idx = _collect_dsv4_fp8_mqa_logits_shapes(root)
+        self.assertEqual(sorted(idx.keys()), [(64, 128)])
+        self.assertTrue(idx[(64, 128)]["is_ppu_fp4"])
+
+        extra = warmup_module._collect_ppu_extra_warmup_targets(root)
+        self.assertIsNotNone(extra["prefill_w4a8_normal"])
+        self.assertIsNotNone(extra["decode_w4a8_masked"])
+        self.assertIsNotNone(extra["decode_hc_head"])
+
+        grid = _generate_dense_gemm_warmup_m_grid(
+            max_m=262144,
+            n_value=4096,
+            k_value=12288,
+            kind="ppu_fp8_row",
+            num_sms=39,
+        )
+        self.assertIn(363, grid)
+        self.assertIn(600, grid)
+        self.assertEqual(max(grid), 32768)
+
+        mhc_specs = warmup_module._generate_ppu_mhc_prenorm_warmup_specs(max_m=262144)
+        self.assertEqual(mhc_specs[-1], (1, 16384))
+        self.assertTrue(
+            warmup_module._is_deepgemm_nvcc_compile_error(
+                RuntimeError("HGCC compilation failed: tmp.cu")
+            )
+        )
+        with mock.patch.object(
+            warmup_module, "model_warm_up_enabled", return_value=False
+        ):
+            warmup_module.warmup_ppu_dsv4_extra_jit(
+                root,
+                max_m=512,
+                is_decode_role=True,
+                device=torch.device("cpu"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

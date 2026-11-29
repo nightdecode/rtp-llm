@@ -64,6 +64,57 @@ _DENSE_GEMM_FALLBACK_M_GRID = [
 _DENSE_GEMM_HEURISTIC_SCAN_LIMIT = 32768
 _SM100_DENSE_BLOCK_M_CANDIDATES = tuple(range(16, 257, 16))
 _SM100_DENSE_BLOCK_N_CANDIDATES = (16,) + tuple(range(32, 257, 32))
+_PPU_DENSE_GEMM_BASE_M_GRID = (
+    1,
+    4,
+    8,
+    16,
+    24,
+    32,
+    48,
+    64,
+    80,
+    96,
+    128,
+    160,
+    192,
+    224,
+    256,
+    300,
+    320,
+    363,
+    384,
+    448,
+    512,
+    600,
+    640,
+    768,
+    896,
+    1024,
+    1200,
+    1408,
+    1536,
+    1792,
+    2048,
+    2500,
+    3072,
+    4096,
+    5000,
+    6144,
+    8192,
+    10000,
+    12288,
+    16384,
+    24576,
+    32768,
+    49152,
+    65536,
+)
+_PPU_DENSE_BLOCK_M_CANDIDATES = (64, 128, 192, 256)
+_PPU_DENSE_BLOCK_N_CANDIDATES = (64, 128, 256, 384)
+_PPU_MHC_PRENORM_M_GRID = (1, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
+_PPU_NOPAD_MOE_AVG_M_GRID = (1, 16, 32, 64, 96, 128, 192, 256, 384, 512)
+_PPU_LM_HEAD_DECODE_M_GRID = (1, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512)
 
 _BRANCH_KERNEL_JIT_WARMED_KEYS: set[tuple] = set()
 _DENSE_GEMM_JIT_WARMED_KEYS: set[tuple] = set()
@@ -73,6 +124,7 @@ _MHC_HEAD_FUSED_JIT_WARMED_KEYS: set[tuple] = set()
 _FP8_MQA_LOGITS_JIT_WARMED_KEYS: set[tuple] = set()
 _SWA_SLOT_DEQUANT_JIT_WARMED_KEYS: set[tuple] = set()
 _CP_METADATA_JIT_WARMED_KEYS: set[tuple] = set()
+_PPU_EXTRA_JIT_WARMED_KEYS: set[tuple] = set()
 _CP_METADATA_WARMUP_EPOCH = 0
 _CP_METADATA_WARMUP_TIMEOUT_SECONDS = 600
 _DEEPGEMM_WARMUP_COMPILE_RETRIES = 2
@@ -551,7 +603,11 @@ def _run_deepgemm_warmup_launches_serialized(label: str, launch_fn: Any) -> None
 
 
 def _is_deepgemm_nvcc_compile_error(error: BaseException) -> bool:
-    return "NVCC compilation failed" in str(error)
+    message = str(error)
+    return (
+        "NVCC compilation failed" in message
+        or "HGCC compilation failed" in message
+    )
 
 
 def _is_tilelang_transient_nvcc_compile_error(error: BaseException) -> bool:
@@ -1117,6 +1173,34 @@ def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[str, int, int], di
             )
             continue
 
+        if (
+            cls_name == "PpuFp8Linear"
+            and hasattr(module, "n")
+            and hasattr(module, "k")
+        ):
+            weight = getattr(module, "weight", None)
+            scale = getattr(module, "weight_scale", None)
+            if weight is None or scale is None:
+                continue
+            quantization = str(getattr(module, "quantization", "auto"))
+            decode_attn = bool(getattr(module, "_decode_attention_gemm", False))
+            scale_tag = "col" if quantization == "v2_column" else "row"
+            kind = f"ppu_fp8_{scale_tag}_attn" if decode_attn else f"ppu_fp8_{scale_tag}"
+            key = _shape_key(kind, int(module.n), int(module.k))
+            _maybe_add_shape(
+                shapes,
+                key,
+                {
+                    "name": module_name,
+                    "module": module,
+                    "weight": weight,
+                    "scale": scale,
+                    "quantization": quantization,
+                    "decode_attention_gemm": decode_attn,
+                },
+            )
+            continue
+
         if getattr(module, "storage", None) == "fp4":
             weight = getattr(module, "weight", None)
             scale = getattr(module, "scale_gemm", None)
@@ -1148,26 +1232,31 @@ def _collect_dsv4_dense_gemm_shapes(model: Any) -> Dict[tuple[str, int, int], di
     # if production still cold-JITs ``sm100_fp8(_fp4)?_gemm_1d1d`` after the
     # health gate opens, the (kind, N, K) collected here is incomplete.
     fp8_keys = sorted(k for k in shapes if k[0] == "fp8")
+    ppu_fp8_keys = sorted(k for k in shapes if k[0].startswith("ppu_fp8"))
     fp8_fp4_keys = sorted(k for k in shapes if k[0] == "fp8_fp4")
     logging.info(
-        "[DSV4 DenseGEMM] collected shapes: fp8=%d fp8_fp4=%d total=%d",
+        "[DSV4 DenseGEMM] collected shapes: fp8=%d ppu_fp8=%d fp8_fp4=%d total=%d",
         len(fp8_keys),
+        len(ppu_fp8_keys),
         len(fp8_fp4_keys),
         len(shapes),
     )
     if fp8_keys:
         logging.info("[DSV4 DenseGEMM]   fp8 (N,K): %s", fp8_keys)
+    if ppu_fp8_keys:
+        logging.info("[DSV4 DenseGEMM]   ppu_fp8 (N,K): %s", ppu_fp8_keys)
     if fp8_fp4_keys:
         logging.info("[DSV4 DenseGEMM]   fp8_fp4 (N,K): %s", fp8_fp4_keys)
     return shapes
 
 
 def _collect_dsv4_mhc_prenorm_shapes(model: Any) -> Dict[tuple[int, int], dict]:
-    """Collect mHC DeepGEMM prenorm GEMM shapes from live TileLang HC units."""
+    """Collect mHC DeepGEMM prenorm GEMM shapes from live TileLang/PPU HC units."""
 
     shapes: Dict[tuple[int, int], dict] = {}
     for module_name, module in model.named_modules():
-        if module.__class__.__name__ != "TileLangHCUnit":
+        cls_name = module.__class__.__name__
+        if cls_name not in ("TileLangHCUnit", "PpuHCUnit"):
             continue
         fn = getattr(module, "fn", None)
         if not isinstance(fn, torch.Tensor) or fn.dim() != 2:
@@ -1184,6 +1273,8 @@ def _collect_dsv4_mhc_prenorm_shapes(model: Any) -> Dict[tuple[int, int], dict]:
         if key not in shapes:
             shapes[key] = {
                 "name": module_name,
+                "module": module,
+                "is_ppu": cls_name == "PpuHCUnit",
                 "fn": fn,
                 "scale": scale if isinstance(scale, torch.Tensor) else None,
                 "base": base if isinstance(base, torch.Tensor) else None,
@@ -1252,6 +1343,35 @@ def _collect_dsv4_batched_fp8_einsum_shapes(
 
     shapes: Dict[tuple[int, int, int], dict] = {}
     for module_name, module in model.named_modules():
+        if (
+            module.__class__.__name__ == "PpuWoAFp8Linear"
+            and bool(getattr(module, "sglang_layout", False))
+            and getattr(module, "quantization", "auto") == "v2_row"
+            and bool(getattr(module, "fuse_inverse_rope_quant", False))
+        ):
+            weight = getattr(module, "weight", None)
+            scale = getattr(module, "weight_scale", None)
+            groups = int(getattr(module, "groups", 0) or 0)
+            rank = int(getattr(module, "rank", 0) or 0)
+            k_local = int(getattr(module, "k_local", 0) or 0)
+            if (
+                isinstance(weight, torch.Tensor)
+                and isinstance(scale, torch.Tensor)
+                and groups > 0
+                and rank > 0
+                and k_local > 0
+            ):
+                key = (groups, rank, k_local)
+                if key not in shapes:
+                    shapes[key] = {
+                        "name": module_name,
+                        "module": module,
+                        "weight": weight,
+                        "scale": scale,
+                        "is_ppu": True,
+                    }
+            continue
+
         weight = getattr(module, "_wo_a_stk_w", None)
         scale = getattr(module, "_wo_a_stk_s", None)
         if not isinstance(weight, torch.Tensor) or not isinstance(scale, torch.Tensor):
@@ -1278,11 +1398,12 @@ def _collect_dsv4_batched_fp8_einsum_shapes(
 
 
 def _collect_dsv4_fp8_mqa_logits_shapes(model: Any) -> Dict[tuple[int, int], dict]:
-    """Collect non-paged FP8 MQA logits shapes from live FP8 indexer modules."""
+    """Collect FP8/FP4 MQA logits shapes from live indexer modules."""
 
     shapes: Dict[tuple[int, int], dict] = {}
     for module_name, module in model.named_modules():
-        if module.__class__.__name__ != "IndexerFP8":
+        cls_name = module.__class__.__name__
+        if cls_name not in ("IndexerFP8", "PpuFP4Indexer"):
             continue
         num_heads = int(getattr(module, "n_heads", 0) or 0)
         head_dim = int(getattr(module, "head_dim", 0) or 0)
@@ -1290,10 +1411,14 @@ def _collect_dsv4_fp8_mqa_logits_shapes(model: Any) -> Dict[tuple[int, int], dic
             continue
         key = (num_heads, head_dim)
         if key not in shapes:
-            shapes[key] = {"name": module_name}
+            shapes[key] = {
+                "name": module_name,
+                "module": module,
+                "is_ppu_fp4": cls_name == "PpuFP4Indexer",
+            }
 
     logging.info(
-        "[DSV4 FP8MQALogits] collected prefill indexer shapes: count=%d shapes=%s",
+        "[DSV4 FP8MQALogits] collected indexer shapes: count=%d shapes=%s",
         len(shapes),
         sorted(shapes.keys()),
     )
@@ -1649,6 +1774,13 @@ def _generate_dense_gemm_warmup_m_grid(
     num_sms: int,
     num_groups: int = 1,
 ) -> tuple[int, ...]:
+    if str(kind).startswith("ppu_fp8"):
+        return _generate_ppu_dense_gemm_warmup_m_grid(
+            max_m=max_m,
+            n_value=n_value,
+            num_sms=num_sms,
+            num_groups=num_groups,
+        )
     reps_by_signature: dict[tuple[int, ...], int] = {}
     for m_value in _candidate_dense_gemm_m_values(
         max_m=max_m,
@@ -1666,6 +1798,52 @@ def _generate_dense_gemm_warmup_m_grid(
         )
         reps_by_signature.setdefault(signature, m_value)
     return tuple(sorted(reps_by_signature.values()))
+
+
+@lru_cache(maxsize=1024)
+def _generate_ppu_dense_gemm_warmup_m_grid(
+    *,
+    max_m: int,
+    n_value: int,
+    num_sms: int,
+    num_groups: int = 1,
+) -> tuple[int, ...]:
+    """Build an M grid aligned to M890P DeepGEMM tile and wave transitions.
+
+    PPU M890P (39 SMs) uses BLOCK_M in {64, 128, 192, 256} and BLOCK_N in
+    {64, 128, 256, 384}, which differs from SM100's layout heuristic.
+    Cache hits for already-compiled tile templates take <1 ms, so covering
+    every empirical transition plus wave boundaries keeps warmup fast while
+    preventing post-health hgcc compilations on arbitrary non-pow2 prompts.
+    """
+    max_m = min(max(int(max_m), 0), _DENSE_GEMM_HEURISTIC_SCAN_LIMIT)
+    if max_m <= 0:
+        return ()
+    num_sms = max(int(num_sms), 1)
+    num_groups = max(int(num_groups), 1)
+    values = {m for m in _PPU_DENSE_GEMM_BASE_M_GRID if 0 < m <= max_m}
+    values.add(max_m)
+    if num_groups == 1:
+        for block_m in _PPU_DENSE_BLOCK_M_CANDIDATES:
+            for block_n in _PPU_DENSE_BLOCK_N_CANDIDATES:
+                n_blocks = max(1, _ceil_div(int(n_value), block_n))
+                for wave in (1, 2, 3, 4):
+                    m_wave = (wave * num_sms * block_m) // n_blocks
+                    if 0 < m_wave <= max_m:
+                        values.add(m_wave)
+    return tuple(sorted(values))
+
+
+def _generate_ppu_mhc_prenorm_warmup_specs(
+    *,
+    max_m: int,
+) -> tuple[tuple[int, int], ...]:
+    """Return representative (1, m) specs covering all PPU tf32_hc_prenorm_gemm splits."""
+    max_m = min(max(int(max_m), 0), max(_PPU_MHC_PRENORM_M_GRID))
+    if max_m <= 0:
+        return ()
+    values = sorted({m for m in _PPU_MHC_PRENORM_M_GRID if 0 < m <= max_m} | {max_m})
+    return tuple((1, m) for m in values)
 
 
 def _mhc_prenorm_deepgemm_backend_enabled() -> bool:
@@ -1839,13 +2017,22 @@ def warmup_batched_fp8_einsum_jit(
     num_sms = _get_deep_gemm_num_sms(device)
     shape_keys = tuple(sorted(shapes.keys()))
     m_grids = {
-        key: _generate_dense_gemm_warmup_m_grid(
-            max_m=int(max_m),
-            n_value=int(key[1]),
-            k_value=int(key[2]),
-            kind="fp8_batched",
-            num_sms=num_sms,
-            num_groups=int(key[0]),
+        key: (
+            _generate_ppu_dense_gemm_warmup_m_grid(
+                max_m=min(int(max_m), 512),
+                n_value=int(key[1]),
+                num_sms=num_sms,
+                num_groups=int(key[0]),
+            )
+            if shapes[key].get("is_ppu")
+            else _generate_dense_gemm_warmup_m_grid(
+                max_m=int(max_m),
+                n_value=int(key[1]),
+                k_value=int(key[2]),
+                kind="fp8_batched",
+                num_sms=num_sms,
+                num_groups=int(key[0]),
+            )
         )
         for key in shape_keys
     }
@@ -1927,10 +2114,14 @@ def warmup_mhc_prenorm_gemm_jit(
     num_sms = _get_deep_gemm_num_sms(device)
     shape_keys = tuple(sorted(shapes.keys()))
     specs_by_shape = {
-        key: _generate_mhc_prenorm_warmup_specs(
-            max_m=int(max_m),
-            k_value=int(key[1]),
-            num_sms=num_sms,
+        key: (
+            _generate_ppu_mhc_prenorm_warmup_specs(max_m=int(max_m))
+            if shapes[key].get("is_ppu")
+            else _generate_mhc_prenorm_warmup_specs(
+                max_m=int(max_m),
+                k_value=int(key[1]),
+                num_sms=num_sms,
+            )
         )
         for key in shape_keys
     }
@@ -1968,33 +2159,59 @@ def warmup_mhc_prenorm_gemm_jit(
     def _run_warmup_launches() -> None:
         for key in shape_keys:
             info = shapes[key]
-            for num_splits, m_value in specs_by_shape.get(key, ()):
-                _run_deepgemm_warmup_launch_with_retry(
-                    "DSV4 mHC DeepGEMM",
-                    f"shape={key} num_splits={num_splits} m={m_value}",
-                    partial(
-                        _launch_dummy_mhc_prenorm_gemm,
-                        key=key,
-                        info=info,
-                        m_value=m_value,
-                        num_splits=num_splits,
+            if info.get("is_ppu"):
+                for _, m_value in specs_by_shape.get(key, ()):
+                    _run_deepgemm_warmup_launch_with_retry(
+                        "DSV4 mHC PPU DeepGEMM",
+                        f"shape={key} m={m_value}",
+                        partial(
+                            _launch_dummy_ppu_mhc_prenorm_gemm,
+                            key=key,
+                            info=info,
+                            m_value=m_value,
+                            device=device,
+                        ),
                         device=device,
-                    ),
-                    device=device,
-                )
+                    )
                 _run_tilelang_warmup_launch_with_retry(
-                    "DSV4 mHC TileLangFuse",
-                    f"shape={key} num_splits={num_splits} m={m_value}",
+                    "DSV4 mHC PPU TileLang",
+                    f"shape={key}",
                     partial(
-                        _launch_dummy_mhc_pre_big_fuse,
+                        _launch_dummy_ppu_mhc_tilelang,
                         key=key,
                         info=info,
-                        m_value=m_value,
-                        num_splits=num_splits,
                         device=device,
                     ),
                     device=device,
                 )
+            else:
+                for num_splits, m_value in specs_by_shape.get(key, ()):
+                    _run_deepgemm_warmup_launch_with_retry(
+                        "DSV4 mHC DeepGEMM",
+                        f"shape={key} num_splits={num_splits} m={m_value}",
+                        partial(
+                            _launch_dummy_mhc_prenorm_gemm,
+                            key=key,
+                            info=info,
+                            m_value=m_value,
+                            num_splits=num_splits,
+                            device=device,
+                        ),
+                        device=device,
+                    )
+                    _run_tilelang_warmup_launch_with_retry(
+                        "DSV4 mHC TileLangFuse",
+                        f"shape={key} num_splits={num_splits} m={m_value}",
+                        partial(
+                            _launch_dummy_mhc_pre_big_fuse,
+                            key=key,
+                            info=info,
+                            m_value=m_value,
+                            num_splits=num_splits,
+                            device=device,
+                        ),
+                        device=device,
+                    )
             _sync_cuda(device)
             _release_cuda_cache(device)
 
@@ -2062,40 +2279,46 @@ def warmup_fp8_mqa_logits_jit(
     shapes: Dict[tuple[int, int], dict],
     *,
     device: torch.device,
+    is_decode_role: bool = False,
 ) -> None:
-    """Compile DeepGEMM non-paged FP8 MQA logits used by prefill indexer."""
+    """Compile DeepGEMM FP8/FP4 MQA logits used by prefill or decode indexer."""
 
     if not model_warm_up_enabled():
         return
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    if not _fp8_mqa_logits_available():
+    has_ppu_fp4 = any(info.get("is_ppu_fp4") for info in shapes.values())
+    if not has_ppu_fp4 and not _fp8_mqa_logits_available():
         return
     _assert_not_capturing()
 
     shape_keys = tuple(sorted(shapes.keys()))
-    warmup_key = (shape_keys, str(device))
+    warmup_key = (shape_keys, bool(is_decode_role), str(device))
     if warmup_key in _FP8_MQA_LOGITS_JIT_WARMED_KEYS:
         return
 
     rank = _dist_rank()
     if rank == 0:
         logging.info(
-            "[DSV4 FP8MQALogits] JIT warmup start: %d shapes: %s",
+            "[DSV4 FP8MQALogits] JIT warmup start: %d shapes, is_decode=%s: %s",
             len(shape_keys),
+            bool(is_decode_role),
             shape_keys,
         )
 
     def _run_warmup_launches() -> None:
         for key in shape_keys:
+            info = shapes[key]
             _run_deepgemm_warmup_launch_with_retry(
                 "DSV4 FP8MQALogits",
-                f"shape={key}",
+                f"shape={key} ppu_fp4={bool(info.get('is_ppu_fp4'))} decode={bool(is_decode_role)}",
                 partial(
                     _launch_dummy_fp8_mqa_logits,
                     key=key,
                     device=device,
+                    info=info,
+                    is_decode_role=bool(is_decode_role),
                 ),
                 device=device,
             )
@@ -2391,6 +2614,21 @@ def _launch_dummy_gemm(
     device: torch.device,
 ) -> None:
     kind, n_value, k_value = key
+    if kind.startswith("ppu_fp8"):
+        module = info["module"]
+        a = torch.zeros((m_value, k_value), dtype=torch.float8_e4m3fn, device=device)
+        if info.get("quantization") == "v2_column":
+            a_scale = torch.ones(
+                (k_value // 128, m_value), dtype=torch.float32, device=device
+            ).t()
+        else:
+            a_scale = torch.ones(
+                (m_value, k_value // 128), dtype=torch.float32, device=device
+            )
+        out = module.forward_quantized(a, a_scale)
+        del a, a_scale, out
+        return
+
     if kind == "fp8":
         from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import fp8_gemm_nt
 
@@ -2442,9 +2680,20 @@ def _launch_dummy_batched_fp8_einsum(
     m_value: int,
     device: torch.device,
 ) -> None:
+    groups, n_value, k_value = key
+    if info.get("is_ppu"):
+        payload = torch.zeros(
+            (groups, m_value, k_value), dtype=torch.float8_e4m3fn, device=device
+        )
+        scales = torch.ones(
+            (groups, k_value // 128, m_value), dtype=torch.float32, device=device
+        ).transpose(1, 2)
+        out = info["module"].forward_permuted(payload, scales)
+        del payload, scales, out
+        return
+
     import deep_gemm
 
-    groups, n_value, k_value = key
     a, a_scale = _create_dummy_batched_fp8_einsum_input(
         m_value=m_value,
         groups=groups,
@@ -2460,6 +2709,48 @@ def _launch_dummy_batched_fp8_einsum(
         recipe=(1, 1, 128),
     )
     del a, a_scale, out
+
+
+def _launch_dummy_ppu_mhc_prenorm_gemm(
+    *,
+    key: tuple[int, int],
+    info: dict,
+    m_value: int,
+    device: torch.device,
+) -> None:
+    n_value, k_value = key
+    x = torch.zeros((m_value, k_value), dtype=torch.bfloat16, device=device)
+    out = torch.empty((1, m_value, n_value), dtype=torch.float32, device=device)
+    sqrsum = torch.empty((1, m_value), dtype=torch.float32, device=device)
+    info["module"]._prenorm_gemm(x, info["fn"], out, sqrsum)
+    del x, out, sqrsum
+
+
+def _launch_dummy_ppu_mhc_tilelang(
+    *,
+    key: tuple[int, int],
+    info: dict,
+    device: torch.device,
+) -> None:
+    from types import SimpleNamespace
+
+    _, k_value = key
+    module = info["module"]
+    hc_mult = int(info.get("hc_mult", 4) or 4)
+    dim = int(info.get("dim", 0) or 0) or (int(k_value) // max(hc_mult, 1))
+    residual = torch.zeros((2, hc_mult, dim), dtype=torch.bfloat16, device=device)
+    y, post, comb = module.pre(residual)
+    if getattr(module, "_fuse_norm", False):
+        dummy_norm = SimpleNamespace(
+            weight=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            variance_epsilon=float(info.get("norm_eps", 1.0e-6)),
+        )
+        y_norm, post_norm, comb_norm = module.pre_norm(
+            residual, dummy_norm, tp_size=1, tp_rank=0
+        )
+        del dummy_norm, y_norm, post_norm, comb_norm
+    post_out = module.post(y, residual, post, comb)
+    del residual, y, post, comb, post_out
 
 
 def _launch_dummy_mhc_prenorm_gemm(
@@ -2619,10 +2910,91 @@ def _launch_dummy_fp8_mqa_logits(
     *,
     key: tuple[int, int],
     device: torch.device,
+    info: Optional[dict] = None,
+    is_decode_role: bool = False,
 ) -> None:
     import deep_gemm
 
     num_heads, head_dim = key
+    if info and info.get("is_ppu_fp4"):
+        if is_decode_role:
+            from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import (
+                paged_score,
+                paged_score_schedule,
+            )
+
+            page_size = 64
+            q = torch.zeros(
+                (1, 1, num_heads, head_dim // 2), dtype=torch.int8, device=device
+            )
+            qs = torch.full(
+                (1, 1, num_heads), 0x7F7F7F7F, dtype=torch.int32, device=device
+            )
+            weights = torch.zeros(
+                (1, num_heads), dtype=torch.float32, device=device
+            )
+            cache = torch.zeros((2, page_size, 68), dtype=torch.uint8, device=device)
+            block_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+            lengths = torch.tensor([[page_size]], dtype=torch.int32, device=device)
+            schedule = paged_score_schedule(lengths, page_size, num_heads)
+            logits = paged_score(
+                q,
+                qs,
+                weights,
+                cache,
+                block_table,
+                lengths,
+                page_size * 2,
+                schedule=schedule,
+            )
+            del q, qs, weights, cache, block_table, lengths, schedule, logits
+            return
+
+        precompiled = getattr(deep_gemm, "_C", None) is not None
+        seq_len = 8
+        for seq_len_kv in (64, 512):
+            q = torch.zeros(
+                (seq_len, num_heads, head_dim // 2), dtype=torch.int8, device=device
+            )
+            qs = torch.full(
+                (seq_len, num_heads), 0x7F7F7F7F, dtype=torch.int32, device=device
+            )
+            k = torch.zeros(
+                (seq_len_kv, head_dim // 2), dtype=torch.int8, device=device
+            )
+            k_scale = torch.full(
+                (seq_len_kv,), 0x7F7F7F7F, dtype=torch.int32, device=device
+            )
+            ks = torch.zeros((seq_len,), dtype=torch.int32, device=device)
+            ke = torch.full((seq_len,), seq_len_kv, dtype=torch.int32, device=device)
+            if precompiled:
+                weights = torch.zeros(
+                    (seq_len, num_heads), dtype=torch.bfloat16, device=device
+                )
+                logits = deep_gemm.fp8_fp4_mqa_logits(
+                    (q, qs),
+                    (k, k_scale),
+                    weights,
+                    ks,
+                    ke,
+                    seq_len_kv,
+                )
+            else:
+                weights = torch.zeros(
+                    (seq_len, num_heads), dtype=torch.float32, device=device
+                )
+                logits = deep_gemm.fp8_fp4_mqa_logits(
+                    (q, qs.unsqueeze(-1)),
+                    (k, k_scale.unsqueeze(-1)),
+                    weights,
+                    ks,
+                    ke,
+                    clean_logits=False,
+                    logits_dtype=torch.bfloat16,
+                )
+            del q, qs, k, k_scale, weights, ks, ke, logits
+        return
+
     block_q = max(1, 128 // int(num_heads))
     seq_len = max(1, block_q)
     seq_len_kv = 256
@@ -2646,3 +3018,314 @@ def _launch_dummy_fp8_mqa_logits(
         0,
     )
     del q, k, k_scale, weights, ks, ke, logits
+
+
+def _collect_ppu_extra_warmup_targets(model: Any) -> dict[str, Any]:
+    """Collect PPU-only MoE / Decode HC / lm_head warmup targets from a live model."""
+    targets: dict[str, Any] = {
+        "prefill_w4a8_normal": None,
+        "decode_w4a8_masked": None,
+        "decode_hc_head": None,
+    }
+    for _, module in model.named_modules():
+        cls_name = module.__class__.__name__
+        if (
+            cls_name == "PpuDeepEPW4A8NormalStrategy"
+            and targets["prefill_w4a8_normal"] is None
+        ):
+            targets["prefill_w4a8_normal"] = module
+        elif (
+            cls_name == "PpuDeepEPW4A8Strategy"
+            and targets["decode_w4a8_masked"] is None
+        ):
+            targets["decode_w4a8_masked"] = module
+        elif (
+            cls_name == "PpuDecodeHCHead"
+            and targets["decode_hc_head"] is None
+        ):
+            targets["decode_hc_head"] = module
+    return targets
+
+
+def _warmup_ppu_prefill_w4a8_normal(strategy: Any, device: torch.device) -> None:
+    cfg = strategy.cfg
+    e = int(cfg.n_local_experts)
+    dim = int(cfg.dim)
+    inter = int(cfg.moe_inter_dim)
+    if e <= 0 or dim <= 0 or inter <= 0:
+        return
+    layout = getattr(strategy, "_layout", "nopad")
+    if layout == "nopad" and hasattr(strategy, "_ppu_w13") and hasattr(strategy, "_ppu_w2"):
+        for avg_m in _PPU_NOPAD_MOE_AVG_M_GRID:
+            total = e * int(avg_m)
+            if total > 32768:
+                continue
+            eids = torch.arange(e, dtype=torch.int32, device=device).repeat_interleave(
+                int(avg_m)
+            )
+            cnts = torch.full((e,), int(avg_m), dtype=torch.int32, device=device)
+
+            def _launch_g1() -> None:
+                x1 = torch.zeros(
+                    (total, dim), dtype=torch.float8_e4m3fn, device=device
+                )
+                s1 = torch.ones((total, dim // 128), dtype=torch.float32, device=device)
+                out1 = torch.empty((total, 2 * inter), dtype=torch.bfloat16, device=device)
+                strategy._run_gemm(
+                    (x1, s1),
+                    (strategy._ppu_w13, strategy._ppu_s13),
+                    strategy._ppu_outer13,
+                    out1,
+                    eids,
+                    cnts,
+                )
+                del x1, s1, out1
+
+            def _launch_g2() -> None:
+                x2 = torch.zeros(
+                    (total, inter), dtype=torch.float8_e4m3fn, device=device
+                )
+                s2 = torch.ones(
+                    (total, inter // 128), dtype=torch.float32, device=device
+                )
+                out2 = torch.empty((total, dim), dtype=torch.bfloat16, device=device)
+                strategy._run_gemm(
+                    (x2, s2),
+                    (strategy._ppu_w2, strategy._ppu_s2),
+                    strategy._ppu_outer2,
+                    out2,
+                    eids,
+                    cnts,
+                )
+                del x2, s2, out2
+
+            _run_deepgemm_warmup_launch_with_retry(
+                "DSV4 PPU NoPadMoE",
+                f"gemm1 E={e} N={2 * inter} K={dim} avg_m={avg_m}",
+                _launch_g1,
+                device=device,
+            )
+            _run_deepgemm_warmup_launch_with_retry(
+                "DSV4 PPU NoPadMoE",
+                f"gemm2 E={e} N={dim} K={inter} avg_m={avg_m}",
+                _launch_g2,
+                device=device,
+            )
+            del eids, cnts
+        _sync_cuda(device)
+        _release_cuda_cache(device)
+    elif layout == "masked" and hasattr(strategy, "_w13_masked") and hasattr(strategy, "_w2_masked"):
+        from rtp_llm.models_py.kernels.ppu.moe.ppu_w4a8_masked import (
+            w4a8_experts_masked,
+        )
+
+        capacity = 128
+        payload = torch.zeros((e, capacity, dim), dtype=torch.float8_e4m3fn, device=device)
+        scales = torch.ones((e, capacity, 1), dtype=torch.float32, device=device)
+        counts = torch.full((e,), 16, dtype=torch.int32, device=device)
+        swiglu_limit = float(cfg.swiglu_limit) if float(cfg.swiglu_limit) > 0 else None
+
+        def _launch_masked() -> None:
+            out = w4a8_experts_masked(
+                (payload, scales),
+                strategy._w13_masked,
+                strategy._w2_masked,
+                counts,
+                inter=inter,
+                expected_m=capacity,
+                swiglu_limit=swiglu_limit,
+            )
+            del out
+
+        _run_deepgemm_warmup_launch_with_retry(
+            "DSV4 PPU MaskedPrefillMoE",
+            f"E={e} inter={inter} cap={capacity}",
+            _launch_masked,
+            device=device,
+        )
+        del payload, scales, counts
+        _sync_cuda(device)
+        _release_cuda_cache(device)
+
+
+def _warmup_ppu_decode_w4a8_masked(strategy: Any, device: torch.device) -> None:
+    if not (hasattr(strategy, "_w13") and hasattr(strategy, "_w2")):
+        return
+    from rtp_llm.models_py.kernels.ppu.moe.ppu_w4a8_masked import w4a8_experts_masked
+
+    cfg = strategy.cfg
+    e = int(cfg.n_local_experts)
+    dim = int(cfg.dim)
+    inter = int(cfg.moe_inter_dim)
+    if e <= 0 or dim <= 0 or inter <= 0:
+        return
+    swiglu_limit = float(cfg.swiglu_limit) if float(cfg.swiglu_limit) > 0 else None
+    tile_mode = getattr(strategy, "_tile_mode", "adaptive")
+    if tile_mode == "adaptive":
+        plans = (
+            (16, getattr(strategy, "_decode_cfg", None)),
+            (64, getattr(strategy, "_highbs_cfg", None)),
+        )
+    else:
+        plans = ((16, getattr(strategy, "_configs", None)),)
+
+    rows = 64
+    payload = torch.zeros((e, rows, dim), dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.ones((e, rows, 1), dtype=torch.float32, device=device)
+    counts = torch.full((e,), 16, dtype=torch.int32, device=device)
+    out = torch.empty((e, rows, dim), dtype=torch.bfloat16, device=device)
+    for expected_m, tile_cfg in plans:
+        def _launch(em=expected_m, tc=tile_cfg) -> None:
+            w4a8_experts_masked(
+                (payload, scales),
+                strategy._w13,
+                strategy._w2,
+                counts,
+                inter=inter,
+                expected_m=em,
+                swiglu_limit=swiglu_limit,
+                out=out,
+                configs=tc,
+            )
+
+        _run_deepgemm_warmup_launch_with_retry(
+            "DSV4 PPU DecodeW4A8MoE",
+            f"E={e} inter={inter} expected_m={expected_m} tile={tile_cfg}",
+            _launch,
+            device=device,
+        )
+    del payload, scales, counts, out
+    _sync_cuda(device)
+    _release_cuda_cache(device)
+
+
+def _warmup_ppu_decode_lm_head(
+    lm_head_weight: Optional[torch.Tensor],
+    *,
+    max_m: int,
+    device: torch.device,
+) -> None:
+    if (
+        not isinstance(lm_head_weight, torch.Tensor)
+        or not lm_head_weight.is_cuda
+        or lm_head_weight.ndim != 2
+        or lm_head_weight.dtype != torch.bfloat16
+        or not lm_head_weight.is_contiguous()
+    ):
+        return
+    from rtp_llm.models_py.kernels.ppu.ppu_lm_head import (
+        bf16_lm_head_route_a,
+        ppu_lm_head_max_m,
+    )
+
+    cap = min(max(int(max_m), 1), ppu_lm_head_max_m())
+    k_value = int(lm_head_weight.shape[1])
+    m_values = sorted({m for m in _PPU_LM_HEAD_DECODE_M_GRID if 0 < m <= cap} | {cap})
+    for m_value in m_values:
+        def _launch(mv=m_value) -> None:
+            hidden = torch.zeros((mv, k_value), dtype=torch.bfloat16, device=device)
+            out = bf16_lm_head_route_a(hidden, lm_head_weight)
+            del hidden, out
+
+        _run_deepgemm_warmup_launch_with_retry(
+            "DSV4 PPU DecodeLmHead",
+            f"M={m_value} N={int(lm_head_weight.shape[0])} K={k_value}",
+            _launch,
+            device=device,
+        )
+    _sync_cuda(device)
+    _release_cuda_cache(device)
+
+
+def _warmup_ppu_decode_hc_head(head: Any, device: torch.device) -> None:
+    if getattr(head, "tp_size", 1) != 1:
+        return
+    from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_head_sum import hc_head_sum
+
+    x = torch.zeros((1, 4, 4096), dtype=torch.bfloat16, device=device)
+    pre = torch.ones((1, 4), dtype=torch.float32, device=device)
+    out = hc_head_sum(x, pre, float(getattr(head, "hc_eps", 1.0e-6)))
+    del x, pre, out
+    _sync_cuda(device)
+
+
+@torch.inference_mode()
+def warmup_ppu_dsv4_extra_jit(
+    model: Any,
+    *,
+    max_m: int,
+    is_decode_role: bool,
+    device: torch.device,
+    lm_head_weight: Optional[torch.Tensor] = None,
+) -> None:
+    """Serialize PPU-specific DeepGEMM / JIT kernel compilation on rank 0.
+
+    Covers kernels outside the shared dense-GEMM/mHC/indexer collectors:
+      * Prefill W4A8 nopad/masked MoE grouped GEMMs + NVFP4->FP8 dequantize
+      * Decode W4A8 masked MoE grouped GEMMs (both decode and highbs tiles)
+      * Decode BF16 DeepGEMM lm_head across reachable M buckets
+      * Decode fused HC head reduction kernel
+    """
+    if not model_warm_up_enabled():
+        return
+    device = torch.device(device)
+    if not _is_cuda_device(device):
+        return
+    _assert_not_capturing()
+
+    targets = _collect_ppu_extra_warmup_targets(model)
+    has_lm_head = (
+        bool(is_decode_role)
+        and isinstance(lm_head_weight, torch.Tensor)
+        and lm_head_weight.is_cuda
+        and lm_head_weight.ndim == 2
+        and lm_head_weight.dtype == torch.bfloat16
+    )
+    if (
+        targets["prefill_w4a8_normal"] is None
+        and targets["decode_w4a8_masked"] is None
+        and targets["decode_hc_head"] is None
+        and not has_lm_head
+    ):
+        return
+
+    warmup_key = (
+        int(max_m),
+        bool(is_decode_role),
+        targets["prefill_w4a8_normal"] is not None,
+        targets["decode_w4a8_masked"] is not None,
+        targets["decode_hc_head"] is not None,
+        tuple(lm_head_weight.shape) if has_lm_head else None,
+        str(device),
+    )
+    if warmup_key in _PPU_EXTRA_JIT_WARMED_KEYS:
+        return
+
+    rank = _dist_rank()
+    if rank == 0:
+        logging.info(
+            "[DSV4 PPUExtra] JIT warmup start: is_decode=%s prefill_w4a8=%s "
+            "decode_w4a8=%s decode_hc_head=%s decode_lm_head=%s max_m=%d",
+            bool(is_decode_role),
+            targets["prefill_w4a8_normal"] is not None,
+            targets["decode_w4a8_masked"] is not None,
+            targets["decode_hc_head"] is not None,
+            has_lm_head,
+            int(max_m),
+        )
+
+    def _run_warmup_launches() -> None:
+        if targets["prefill_w4a8_normal"] is not None:
+            _warmup_ppu_prefill_w4a8_normal(targets["prefill_w4a8_normal"], device)
+        if targets["decode_w4a8_masked"] is not None:
+            _warmup_ppu_decode_w4a8_masked(targets["decode_w4a8_masked"], device)
+        if has_lm_head:
+            _warmup_ppu_decode_lm_head(lm_head_weight, max_m=max_m, device=device)
+        if targets["decode_hc_head"] is not None:
+            _warmup_ppu_decode_hc_head(targets["decode_hc_head"], device)
+
+    t0 = time.time()
+    _run_deepgemm_warmup_launches_serialized("DSV4 PPUExtra", _run_warmup_launches)
+    if rank == 0:
+        logging.info("[DSV4 PPUExtra] JIT warmup done in %.2fs", time.time() - t0)
+    _PPU_EXTRA_JIT_WARMED_KEYS.add(warmup_key)
