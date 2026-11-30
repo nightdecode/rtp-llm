@@ -2,10 +2,13 @@
 
 import torch
 import torch.nn.functional as F
+from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
 from rtp_llm.models_py.kernels.ppu.attention.ppu_fp4_indexer_cache import (
     build_decode_plan,
     build_plans,
     gather_k,
+    gather_k_cp_padded,
+    write_states,
 )
 from rtp_llm.models_py.kernels.ppu.attention.ppu_inverse_rope import (
     inverse_rope_inplace,
@@ -27,6 +30,8 @@ from rtp_llm.models_py.modules.dsv4.ppu.attention.decode_query import (
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.attention import AttentionFP8
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor import (
     CompressorFP8,
+    _build_cp_full_state_read_cache,
+    _cp_sliced_state_read_needed,
     _linear_bf16_bf16_fp32,
 )
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.indexer import IndexerFP8
@@ -75,15 +80,21 @@ class PpuFP4Compressor(CompressorFP8):
             requires_grad=False,
         )
 
+    def _get_dummy_c4_state(self, device):
+        cached = getattr(self, "_dummy_c4_state", None)
+        if cached is None or cached.device != device:
+            cached = torch.zeros((1, 4, 512), dtype=torch.float32, device=device)
+            self._dummy_c4_state = cached
+        return cached
+
     def _launch(self, kv_flat, score_flat, meta, seq_start=None):
         if self._state_pool_3d is None or self._kv_pool_view is None:
             return
-        if (
+        cp_sharded = (
             self._cp_ctx is not None
             and self._cp_ctx.cp_size > 1
             and getattr(self._cp_ctx, "kv_cache_sharded", False)
-        ):
-            raise ValueError("FP4 Indexer CP-sharded KV cache is not qualified")
+        )
         n = kv_flat.shape[0]
         if not n:
             return
@@ -95,15 +106,58 @@ class PpuFP4Compressor(CompressorFP8):
         ):
             raise ValueError("FP4 compressor requires the fused KV/score projection")
         fused = kv_flat.as_strided((n, 512), (512, 1))
-        c, w, slots = build_plans(
-            meta,
-            self._state_block_table,
-            self._state_eb,
-            self._state_tokens_per_block,
-            seq_start,
-        )
-        with record_function_range("dsv4.ppu.fp4.indexer.compress"):
-            compressed = compress4(self._state_pool_3d, fused, self.ape, c, w)
+        if cp_sharded:
+            cp_size = int(self._cp_ctx.cp_size)
+            full_state_eb = self._state_eb * cp_size
+            use_varlen_raw = (
+                meta.is_batched
+                and meta.seq_start_per_req is not None
+                and meta.cu_seq_per_req is not None
+            )
+            raw_disabled = (seq_start is None) and not use_varlen_raw
+            if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
+                with record_function_range("dsv4.ppu.fp4.indexer.cp_gather_state"):
+                    read_state, read_bt = _build_cp_full_state_read_cache(
+                        self._state_pool_3d,
+                        self._state_block_table,
+                        cp_size,
+                        seq_start_per_req=(
+                            meta.seq_start_per_req if use_varlen_raw else None
+                        ),
+                        token_count=(1 + int(self.overlap)) * self.compress_ratio,
+                        state_tokens_per_block=self._state_tokens_per_block,
+                        selection_cache_key=meta,
+                    )
+            else:
+                # No prefix history to read (buffer_len == 0 for every token):
+                # satisfy compress4's [*, 4, 512] matcher without gathering.
+                read_state = self._get_dummy_c4_state(fused.device)
+                read_bt = self._state_block_table
+            c, _, slots = build_plans(
+                meta,
+                read_bt,
+                full_state_eb,
+                self._state_tokens_per_block,
+                seq_start,
+            )
+            empty_w = torch.empty((0, 8), dtype=torch.uint8, device=fused.device)
+            # Compress (read prefix history) before writing new local states so
+            # ring wrap-around cannot overwrite unread prefix history.
+            with record_function_range("dsv4.ppu.fp4.indexer.compress"):
+                compressed = compress4(read_state, fused, self.ape, c, empty_w)
+            if meta.state_slots is not None:
+                with record_function_range("dsv4.ppu.fp4.indexer.write_states"):
+                    write_states(fused, self._state_pool_3d, meta.state_slots)
+        else:
+            c, w, slots = build_plans(
+                meta,
+                self._state_block_table,
+                self._state_eb,
+                self._state_tokens_per_block,
+                seq_start,
+            )
+            with record_function_range("dsv4.ppu.fp4.indexer.compress"):
+                compressed = compress4(self._state_pool_3d, fused, self.ape, c, w)
         freqs = torch.view_as_real(self.freqs_cis).flatten(-2)
         with record_function_range("dsv4.ppu.fp4.indexer.norm_rope_store"):
             norm_rope_store(
@@ -187,6 +241,28 @@ class PpuFP4Indexer(IndexerFP8):
         )
         self.weight_scale = self.softmax_scale * self.n_heads**-0.5
 
+    def _gather_k_cp_sharded(self, meta):
+        plan = getattr(meta, "indexer_cp_plan", None)
+        if plan is None:
+            raise RuntimeError(
+                "FP4 Indexer CP-sharded gather requires prebuilt indexer_cp_plan"
+            )
+        local_packed = gather_k_cp_padded(
+            self._kv_pool_view,
+            meta.block_table_i32,
+            plan.per_req_local_kv_lens,
+            plan.per_req_actual_local_kv_lens,
+            plan.total_local_T,
+            self._kv_eb,
+        )
+        with record_function_range("dsv4.cp.all_gather.fp4_indexer_k.launch"):
+            gathered = all_gather(local_packed, group=Group.TP)
+        with record_function_range("dsv4.cp.all_gather.fp4_indexer_k.restore"):
+            restored = gathered.index_select(0, plan.restore_indices)
+            k = restored[:, :64].contiguous().view(torch.int8)
+            ks = restored[:, 64:].contiguous().view(torch.int32)
+        return k, ks
+
     def _forward_prefill_impl(
         self,
         x,
@@ -199,12 +275,15 @@ class PpuFP4Indexer(IndexerFP8):
         before_gather_k=None,
     ):
         meta = attention_inputs
-        if (
+        cp_sharded = (
             self._cp_ctx is not None
             and self._cp_ctx.cp_size > 1
             and getattr(self._cp_ctx, "kv_cache_sharded", False)
-        ):
-            raise ValueError("FP4 Indexer CP-sharded KV cache is not qualified")
+        )
+        if cp_sharded and meta.T > 0 and getattr(meta, "indexer_cp_plan", None) is None:
+            raise RuntimeError(
+                "PpuFP4Indexer CP-sharded prefill requires attention_inputs.indexer_cp_plan"
+            )
         if (
             self._kv_pool_view is None
             or self._kv_block_table is None
@@ -249,13 +328,16 @@ class PpuFP4Indexer(IndexerFP8):
                 with record_function_range("dsv4.ppu.fp4.indexer.before_gather_k"):
                     before_gather_k()
             with record_function_range("dsv4.ppu.fp4.indexer.gather_k"):
-                k, ks = gather_k(
-                    self._kv_pool_view,
-                    meta.block_table_i32,
-                    meta.cu_kv_seqlens,
-                    meta.T,
-                    self._kv_eb,
-                )
+                if cp_sharded:
+                    k, ks = self._gather_k_cp_sharded(meta)
+                else:
+                    k, ks = gather_k(
+                        self._kv_pool_view,
+                        meta.block_table_i32,
+                        meta.cu_kv_seqlens,
+                        meta.T,
+                        self._kv_eb,
+                    )
             out = torch.empty(
                 (meta.M, self.index_topk), device=x.device, dtype=torch.int32
             )
@@ -275,7 +357,7 @@ class PpuFP4Indexer(IndexerFP8):
                     local_ks = meta.ks[start:end] - k_begin
                     local_ke = meta.ke[start:end] - k_begin
                     with record_function_range("dsv4.ppu.fp4.indexer.score"):
-                        if self._score_precompiled:
+                        if getattr(self, "_score_precompiled", False):
                             logits = self._score(
                                 (q[start:end], qs[start:end].squeeze(-1)),
                                 (request_k, request_k_scale.squeeze(-1)),

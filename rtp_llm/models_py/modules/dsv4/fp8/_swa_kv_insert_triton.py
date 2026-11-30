@@ -229,6 +229,8 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
     cp_rank: int,
     cp_size: int,
     compaction: CPByteSlicedSlotCompaction,
+    *,
+    cache_rope: torch.Tensor | None = None,
 ) -> None:
     assert (
         k.dim() == 2 and k.shape[1] == _INPUT_DIM
@@ -274,6 +276,7 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
         k,
         full_view,
         compact_slots,
+        cache_rope=cache_rope,
     )
     k_cache_raw.index_copy_(
         0, unique_blocks, full_raw[:, slice_start:slice_end].contiguous()

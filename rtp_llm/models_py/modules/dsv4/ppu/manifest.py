@@ -86,10 +86,6 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
                 "PPU DSV4 requires PP1 with CP disabled "
                 "(set DSV4_PPU_ENABLE_PREFILL_CP=1 for Prefill CP)"
             )
-        if getattr(cp_cfg, "kv_cache_sharded", False):
-            raise ValueError(
-                "PPU DSV4 Prefill CP currently requires PREFILL_CP_KV_CACHE_SHARDED=0"
-            )
     if parallelism.world_size != parallelism.tp_size * parallelism.dp_size:
         raise ValueError("PPU DSV4 requires world_size=TP*DP")
     if parallelism.ep_size not in (1, parallelism.world_size):
@@ -138,7 +134,7 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
     if int(os.environ.get("WORLD_RANK", os.environ.get("LOCAL_RANK", "0"))) == 0:
         logging.info(
             "[PPU DSV4] effective config: role=%s model=%s world=%d tp=%d dp=%d ep=%d "
-            "cp=%s spec_depth=%d max_gen_bs=%d prefix_reuse=%s moe_backend=%s",
+            "cp=%s cp_kv_sharded=%s spec_depth=%d max_gen_bs=%d prefix_reuse=%s moe_backend=%s",
             role,
             model_config.model_type,
             parallelism.world_size,
@@ -146,6 +142,7 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
             parallelism.dp_size,
             parallelism.ep_size,
             cp_cfg.is_enabled(),
+            bool(getattr(cp_cfg, "kv_cache_sharded", False)),
             model_config.gen_num_per_cycle,
             max_generate_batch_size,
             os.environ.get("DSV4_PPU_PREFIX_REUSE", "0"),

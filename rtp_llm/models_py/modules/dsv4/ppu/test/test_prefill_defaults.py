@@ -366,6 +366,106 @@ class PrefillDefaultsTest(unittest.TestCase):
             ],
         )
 
+    def test_swa_cp_byte_sliced_forwards_cache_rope(self):
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            self.skipTest("requires triton")
+        from rtp_llm.models_py.modules.dsv4.fp8 import _swa_kv_insert_triton as ins
+
+        compaction = SimpleNamespace(
+            unique_blocks=torch.tensor([0], dtype=torch.long),
+            compact_slots=torch.tensor([0, 1], dtype=torch.long),
+        )
+        k = torch.zeros((2, 512), dtype=torch.bfloat16)
+        raw = torch.zeros((1, 584), dtype=torch.uint8)
+        slot_mapping = torch.tensor([0, 1], dtype=torch.long)
+        cache_rope = torch.ones((2, 64), dtype=torch.bfloat16)
+        with patch.object(ins, "quantize_and_insert_k_cache") as q_insert:
+            ins.quantize_and_insert_k_cache_cp_byte_sliced(
+                k,
+                raw,
+                slot_mapping,
+                full_entries_per_block=2,
+                cp_rank=0,
+                cp_size=2,
+                compaction=compaction,
+                cache_rope=cache_rope,
+            )
+        q_insert.assert_called_once()
+        self.assertIs(q_insert.call_args.kwargs["cache_rope"], cache_rope)
+
+    def test_manifest_allows_prefill_cp_kv_cache_sharded_and_decode_peer_flag(self):
+        import sys
+        from rtp_llm.models_py.modules.dsv4.ppu import manifest
+
+        fp8_dtype = object()
+        fake_ops = SimpleNamespace(KvCacheDataType=SimpleNamespace(FP8=fp8_dtype))
+
+        def make_cfg(role_name, *, cp_enabled, kv_sharded, tp, dp, ep):
+            model_cfg = SimpleNamespace(
+                hidden_size=4096,
+                model_type="deepseek_v4",
+                num_layers=43,
+                gen_num_per_cycle=5,
+                attn_config=SimpleNamespace(
+                    layer_compress_ratios=[0] * 43,
+                    kv_cache_dtype=fp8_dtype,
+                    kernel_tokens_per_block=256,
+                    tokens_per_block=256,
+                ),
+                dspark_target_layer_ids=[0, 1, 2],
+                eplb_config=SimpleNamespace(enable_eplb=lambda: False),
+            )
+            parallelism = SimpleNamespace(
+                role_type=SimpleNamespace(name=role_name),
+                pp_size=1,
+                world_size=tp * dp,
+                tp_size=tp,
+                dp_size=dp,
+                ep_size=ep,
+                prefill_cp_config=SimpleNamespace(
+                    is_enabled=lambda: cp_enabled,
+                    kv_cache_sharded=kv_sharded,
+                ),
+            )
+            moe_cfg = SimpleNamespace(
+                use_deepep_moe=True,
+                use_deepep_low_latency=(role_name == "DECODE"),
+                use_deepep_internode=False,
+                use_all_gather=False,
+            )
+            return model_cfg, parallelism, moe_cfg
+
+        fake_prefill_provider = Mock(name="PpuModuleProvider")
+        fake_decode_provider = Mock(name="PpuDecodeProvider")
+        stub_mods = {
+            "rtp_llm.ops": fake_ops,
+            "rtp_llm.models_py.modules.dsv4.ppu.ppu_module_provider": SimpleNamespace(
+                PpuModuleProvider=fake_prefill_provider
+            ),
+            "rtp_llm.models_py.modules.dsv4.ppu.ppu_decode_provider": SimpleNamespace(
+                PpuDecodeProvider=fake_decode_provider
+            ),
+        }
+        with patch.dict(sys.modules, stub_mods):
+            pf_cfg = make_cfg(
+                "PREFILL", cp_enabled=True, kv_sharded=True, tp=8, dp=1, ep=8
+            )
+            with patch.dict(os.environ, {"DSV4_PPU_ENABLE_PREFILL_CP": "1"}, clear=False):
+                manifest.build_provider(*pf_cfg, max_generate_batch_size=512)
+            fake_prefill_provider.assert_called_once()
+
+            with patch.dict(os.environ, {"DSV4_PPU_ENABLE_PREFILL_CP": "0"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "DSV4_PPU_ENABLE_PREFILL_CP=1"):
+                    manifest.build_provider(*pf_cfg, max_generate_batch_size=512)
+
+            dec_cfg = make_cfg(
+                "DECODE", cp_enabled=False, kv_sharded=True, tp=1, dp=8, ep=8
+            )
+            manifest.build_provider(*dec_cfg, max_generate_batch_size=64)
+            fake_decode_provider.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

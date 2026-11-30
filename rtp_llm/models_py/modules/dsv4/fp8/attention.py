@@ -2953,7 +2953,12 @@ class AttentionFP8(nn.Module):
             with record_function_range("dsv4.fp8.attn.hca_overlap.swa_write"):
                 # Default-stream work that overlaps with the NCCL gather above.
                 qkv = self._ensure_prefill_kv_full(qkv, common)
-                self._prefill_write_swa_fp8_paged(common, qkv.kv_full)
+                if qkv.cache_rope is not None:
+                    self._prefill_write_swa_fp8_paged(
+                        common, qkv.kv_full, cache_rope=qkv.cache_rope
+                    )
+                else:
+                    self._prefill_write_swa_fp8_paged(common, qkv.kv_full)
             with record_function_range("dsv4.fp8.attn.hca_overlap.finish_compressor"):
                 self.compressor.finish_prefill(main_pending)
             main_pending = None
@@ -5377,6 +5382,7 @@ class AttentionFP8(nn.Module):
                     cp_rank=int(cp_ctx.cp_rank),
                     cp_size=int(cp_ctx.cp_size),
                     compaction=meta.slot_compaction,
+                    cache_rope=cache_rope,
                 )
             else:
                 _ins.quantize_and_insert_k_cache(

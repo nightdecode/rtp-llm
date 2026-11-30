@@ -238,3 +238,151 @@ def gather_k(cache, block_table, cu_kv_seqlens, total, entries):
             16,
         )
     return k, sf
+
+
+@triton.jit
+def _write_states_kernel(
+    SRC,
+    DST,
+    SLOTS,
+    N,
+    TOTAL_SLOTS,
+    DIM: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64)
+    if i >= N:
+        return
+    slot = tl.load(SLOTS + i).to(tl.int64)
+    if slot < 0 or slot >= TOTAL_SLOTS:
+        return
+    d = tl.arange(0, DIM)
+    vals = tl.load(SRC + i * DIM + d)
+    tl.store(DST + slot * DIM + d, vals)
+
+
+def write_states(fused, state_pool, state_slots):
+    """Scatter raw fused FP32 [N, 512] rows into local CP-sliced state slots.
+
+    Mirrors ``write_c4_prefill`` without its 4-row page divisibility matcher so
+    CP-sliced state pools (e.g. ``local_eb`` = 1 or 2 under CP8) work cleanly
+    for any block count. Negative slots are skipped.
+    """
+    if fused.ndim != 2 or fused.shape[1] != 512 or fused.dtype != torch.float32:
+        raise ValueError("FP4 state write requires contiguous FP32 [N, 512] input")
+    if (
+        state_pool.dtype != torch.float32
+        or state_pool.shape[-1] != 512
+        or not state_pool.is_contiguous()
+    ):
+        raise ValueError("FP4 state write requires contiguous FP32 [..., 512] pool")
+    n = int(fused.shape[0])
+    if state_slots.numel() != n:
+        raise ValueError(
+            f"FP4 state write slot count {state_slots.numel()} != rows {n}"
+        )
+    total_slots = int(state_pool.numel() // 512)
+    if n == 0 or total_slots == 0:
+        return
+    fused_c = fused if fused.is_contiguous() else fused.contiguous()
+    slots_c = state_slots.reshape(-1)
+    if not slots_c.is_contiguous():
+        slots_c = slots_c.contiguous()
+    _write_states_kernel[(n,)](
+        fused_c,
+        state_pool.view(-1, 512),
+        slots_c,
+        n,
+        total_slots,
+        DIM=512,
+    )
+
+
+@triton.jit(do_not_specialize=["T", "B", "BT_STRIDE"])
+def _gather_cp_padded(
+    CACHE,
+    BT,
+    PADDED_CU,
+    ACTUAL_LENS,
+    OUT,
+    T,
+    B,
+    BT_STRIDE,
+    EB: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = t < T
+    req = tl.full((BLOCK,), 0, tl.int32)
+    local = tl.full((BLOCK,), 0, tl.int32)
+    for b in range(B):
+        begin = tl.load(PADDED_CU + b).to(tl.int64)
+        end = tl.load(PADDED_CU + b + 1).to(tl.int64)
+        here = (t >= begin) & (t < end)
+        req = tl.where(here, b, req)
+        local = tl.where(here, (t - begin).to(tl.int32), local)
+    actual = tl.load(ACTUAL_LENS + req, live, 0).to(tl.int32)
+    valid = live & (local < actual)
+    physical = tl.load(
+        BT + req.to(tl.int64) * BT_STRIDE + (local // EB).to(tl.int64),
+        valid,
+        0,
+    ).to(tl.int64)
+    slot = (local % EB).to(tl.int64)
+    d = tl.arange(0, 64).to(tl.int64)
+    block_bytes = tl.full((), EB * 68, tl.int64)
+    payload = tl.load(
+        CACHE + physical[:, None] * block_bytes + slot[:, None] * 64 + d[None, :],
+        valid[:, None],
+        0,
+    )
+    tl.store(OUT + t[:, None] * 68 + d[None, :], payload, live[:, None])
+    s = tl.arange(0, 4).to(tl.int64)
+    scales = tl.load(
+        CACHE + physical[:, None] * block_bytes + EB * 64 + slot[:, None] * 4 + s[None, :],
+        valid[:, None],
+        0,
+    )
+    tl.store(OUT + t[:, None] * 68 + 64 + s[None, :], scales, live[:, None])
+
+
+def gather_k_cp_padded(
+    cache,
+    block_table,
+    padded_lens,
+    actual_lens,
+    total_padded,
+    entries,
+):
+    """Gather rank-owned 68B FP4 indexer K+scale rows into padded [total_padded, 68] uint8.
+
+    Packing the 64B FP4 payload and 4B UE8M0 scales per entry allows a single
+    ``uint8`` ``all_gather`` across CP ranks instead of two separate collectives.
+    """
+    if cache.dtype != torch.uint8 or not cache.is_contiguous() or cache.shape[-1] != 68:
+        raise ValueError("FP4 CP gather requires native contiguous 68B cache resources")
+    total_padded = int(total_padded)
+    out = torch.empty((total_padded, 68), device=cache.device, dtype=torch.uint8)
+    if total_padded == 0:
+        return out
+    padded_i32 = padded_lens.to(device=cache.device, dtype=torch.int32).reshape(-1).contiguous()
+    actual_i32 = actual_lens.to(device=cache.device, dtype=torch.int32).reshape(-1).contiguous()
+    b = int(padded_i32.numel())
+    if actual_i32.numel() != b:
+        raise ValueError(
+            f"FP4 CP gather length mismatch: padded={b} vs actual={actual_i32.numel()}"
+        )
+    padded_cu = torch.zeros(b + 1, dtype=torch.int32, device=cache.device)
+    padded_cu[1:] = torch.cumsum(padded_i32.to(torch.int64), dim=0).to(torch.int32)
+    _gather_cp_padded[(triton.cdiv(total_padded, 16),)](
+        cache,
+        block_table,
+        padded_cu,
+        actual_i32,
+        out,
+        total_padded,
+        b,
+        int(block_table.stride(0)),
+        int(entries),
+        16,
+    )
+    return out

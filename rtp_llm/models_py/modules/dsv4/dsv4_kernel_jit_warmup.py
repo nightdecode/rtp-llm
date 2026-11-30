@@ -114,7 +114,7 @@ _PPU_DENSE_BLOCK_M_CANDIDATES = (64, 128, 192, 256)
 _PPU_DENSE_BLOCK_N_CANDIDATES = (64, 128, 256, 384)
 _PPU_MHC_PRENORM_M_GRID = (1, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 _PPU_NOPAD_MOE_AVG_M_GRID = (1, 16, 32, 64, 96, 128, 192, 256, 384, 512)
-_PPU_LM_HEAD_DECODE_M_GRID = (1, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+_PPU_LM_HEAD_DECODE_M_GRID = (1, 4, 8, 16, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512)
 
 _BRANCH_KERNEL_JIT_WARMED_KEYS: set[tuple] = set()
 _DENSE_GEMM_JIT_WARMED_KEYS: set[tuple] = set()
@@ -3021,11 +3021,12 @@ def _launch_dummy_fp8_mqa_logits(
 
 
 def _collect_ppu_extra_warmup_targets(model: Any) -> dict[str, Any]:
-    """Collect PPU-only MoE / Decode HC / lm_head warmup targets from a live model."""
+    """Collect PPU-only MoE / Decode HC / lm_head / FP4 CP warmup targets from a live model."""
     targets: dict[str, Any] = {
         "prefill_w4a8_normal": None,
         "decode_w4a8_masked": None,
         "decode_hc_head": None,
+        "fp4_indexer": None,
     }
     for _, module in model.named_modules():
         cls_name = module.__class__.__name__
@@ -3044,6 +3045,8 @@ def _collect_ppu_extra_warmup_targets(model: Any) -> dict[str, Any]:
             and targets["decode_hc_head"] is None
         ):
             targets["decode_hc_head"] = module
+        elif cls_name == "PpuFP4Indexer" and targets["fp4_indexer"] is None:
+            targets["fp4_indexer"] = module
     return targets
 
 
@@ -3249,6 +3252,25 @@ def _warmup_ppu_decode_hc_head(head: Any, device: torch.device) -> None:
     _sync_cuda(device)
 
 
+def _warmup_ppu_fp4_cp_sharded(device: torch.device) -> None:
+    from rtp_llm.models_py.kernels.ppu.attention.ppu_fp4_indexer_cache import (
+        gather_k_cp_padded,
+        write_states,
+    )
+
+    fused = torch.zeros((4, 512), dtype=torch.float32, device=device)
+    state_pool = torch.zeros((2, 2, 512), dtype=torch.float32, device=device)
+    state_slots = torch.tensor([0, -1, 1, -1], dtype=torch.int64, device=device)
+    write_states(fused, state_pool, state_slots)
+    kv_cache = torch.zeros((2, 64, 68), dtype=torch.uint8, device=device)
+    block_table = torch.ones((1, 1), dtype=torch.int32, device=device)
+    padded_lens = torch.tensor([64], dtype=torch.int64, device=device)
+    actual_lens = torch.tensor([8], dtype=torch.int64, device=device)
+    gathered = gather_k_cp_padded(kv_cache, block_table, padded_lens, actual_lens, 64, 64)
+    del fused, state_pool, state_slots, kv_cache, block_table, padded_lens, actual_lens, gathered
+    _sync_cuda(device)
+
+
 @torch.inference_mode()
 def warmup_ppu_dsv4_extra_jit(
     model: Any,
@@ -3262,6 +3284,7 @@ def warmup_ppu_dsv4_extra_jit(
 
     Covers kernels outside the shared dense-GEMM/mHC/indexer collectors:
       * Prefill W4A8 nopad/masked MoE grouped GEMMs + NVFP4->FP8 dequantize
+      * Prefill CP-sharded FP4 indexer state write + packed K gather
       * Decode W4A8 masked MoE grouped GEMMs (both decode and highbs tiles)
       * Decode BF16 DeepGEMM lm_head across reachable M buckets
       * Decode fused HC head reduction kernel
@@ -3274,6 +3297,19 @@ def warmup_ppu_dsv4_extra_jit(
     _assert_not_capturing()
 
     targets = _collect_ppu_extra_warmup_targets(model)
+    cp_cfg = getattr(getattr(model, "parallelism_config", None), "prefill_cp_config", None)
+    cp_enabled = False
+    if cp_cfg is not None:
+        try:
+            cp_enabled = bool(cp_cfg.is_enabled())
+        except Exception:
+            cp_enabled = False
+    has_fp4_cp_sharded = (
+        not bool(is_decode_role)
+        and targets["fp4_indexer"] is not None
+        and cp_enabled
+        and bool(getattr(cp_cfg, "kv_cache_sharded", False))
+    )
     has_lm_head = (
         bool(is_decode_role)
         and isinstance(lm_head_weight, torch.Tensor)
@@ -3285,6 +3321,7 @@ def warmup_ppu_dsv4_extra_jit(
         targets["prefill_w4a8_normal"] is None
         and targets["decode_w4a8_masked"] is None
         and targets["decode_hc_head"] is None
+        and not has_fp4_cp_sharded
         and not has_lm_head
     ):
         return
@@ -3295,6 +3332,7 @@ def warmup_ppu_dsv4_extra_jit(
         targets["prefill_w4a8_normal"] is not None,
         targets["decode_w4a8_masked"] is not None,
         targets["decode_hc_head"] is not None,
+        has_fp4_cp_sharded,
         tuple(lm_head_weight.shape) if has_lm_head else None,
         str(device),
     )
@@ -3305,9 +3343,10 @@ def warmup_ppu_dsv4_extra_jit(
     if rank == 0:
         logging.info(
             "[DSV4 PPUExtra] JIT warmup start: is_decode=%s prefill_w4a8=%s "
-            "decode_w4a8=%s decode_hc_head=%s decode_lm_head=%s max_m=%d",
+            "fp4_cp_sharded=%s decode_w4a8=%s decode_hc_head=%s decode_lm_head=%s max_m=%d",
             bool(is_decode_role),
             targets["prefill_w4a8_normal"] is not None,
+            has_fp4_cp_sharded,
             targets["decode_w4a8_masked"] is not None,
             targets["decode_hc_head"] is not None,
             has_lm_head,
@@ -3317,6 +3356,8 @@ def warmup_ppu_dsv4_extra_jit(
     def _run_warmup_launches() -> None:
         if targets["prefill_w4a8_normal"] is not None:
             _warmup_ppu_prefill_w4a8_normal(targets["prefill_w4a8_normal"], device)
+        if has_fp4_cp_sharded:
+            _warmup_ppu_fp4_cp_sharded(device)
         if targets["decode_w4a8_masked"] is not None:
             _warmup_ppu_decode_w4a8_masked(targets["decode_w4a8_masked"], device)
         if has_lm_head:

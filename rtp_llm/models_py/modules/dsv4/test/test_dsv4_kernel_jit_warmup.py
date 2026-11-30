@@ -1481,6 +1481,40 @@ class Dsv4KernelJitWarmupTest(unittest.TestCase):
         self.assertIsNotNone(extra["prefill_w4a8_normal"])
         self.assertIsNotNone(extra["decode_w4a8_masked"])
         self.assertIsNotNone(extra["decode_hc_head"])
+        self.assertIsNotNone(extra["fp4_indexer"])
+        self.assertIn(80, warmup_module._PPU_LM_HEAD_DECODE_M_GRID)
+
+        root.parallelism_config = SimpleNamespace(
+            prefill_cp_config=SimpleNamespace(
+                is_enabled=lambda: True,
+                kv_cache_sharded=True,
+            )
+        )
+        with (
+            mock.patch.object(warmup_module, "model_warm_up_enabled", return_value=True),
+            mock.patch.object(warmup_module, "_is_cuda_device", return_value=True),
+            mock.patch.object(warmup_module, "_assert_not_capturing"),
+            mock.patch.object(warmup_module, "_warmup_ppu_prefill_w4a8_normal"),
+            mock.patch.object(warmup_module, "_warmup_ppu_decode_w4a8_masked"),
+            mock.patch.object(warmup_module, "_warmup_ppu_decode_hc_head"),
+            mock.patch.object(
+                warmup_module, "_warmup_ppu_fp4_cp_sharded"
+            ) as fp4_cp_warmup,
+            mock.patch.object(
+                warmup_module,
+                "_run_deepgemm_warmup_launches_serialized",
+                side_effect=lambda _tag, fn: fn(),
+            ),
+        ):
+            warmup_module._PPU_EXTRA_JIT_WARMED_KEYS.clear()
+            warmup_module.warmup_ppu_dsv4_extra_jit(
+                root,
+                max_m=512,
+                is_decode_role=False,
+                device=torch.device("cpu"),
+            )
+            fp4_cp_warmup.assert_called_once()
+            warmup_module._PPU_EXTRA_JIT_WARMED_KEYS.clear()
 
         grid = _generate_dense_gemm_warmup_m_grid(
             max_m=262144,
