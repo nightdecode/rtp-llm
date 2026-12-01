@@ -516,7 +516,7 @@ def topk_bf16(scores, starts, ends, out):
 
     if (
         out.shape[1] == 512
-        and scores.shape[1] <= 262144
+        and scores.shape[1] <= 32768
         and os.environ.get("DSV4_PPU_FAST_TOPK_BF16_512", "1").strip().lower()
         not in ("0", "false", "off")
     ):
