@@ -713,7 +713,7 @@ def run_fused_compress_kv_write(
         seq_start_per_req = positions
         cu_seq_per_req = positions
 
-    hca_split_max_n = int(os.environ.get("DSV4_PPU_HCA_SPLIT_MAX_N", "0"))
+    hca_split_max_n = int(os.environ.get("DSV4_PPU_HCA_SPLIT_MAX_N", "4096"))
     raw_dtype_ok = disable_raw_path or (
         kv_raw.dtype == state_cache.dtype
         and score_raw.dtype == state_cache.dtype
