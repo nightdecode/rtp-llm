@@ -56,9 +56,10 @@ def _token_lengths(
         cache = sched_meta.__dict__.setdefault("_token_lengths_cache", {})
         key = (
             torch.cuda.is_current_stream_capturing(),
-            id(lengths),
             lengths.data_ptr(),
             tuple(lengths.shape),
+            tuple(lengths.stride()),
+            lengths.dtype,
             q_len,
         )
         cached = cache.get(key)
