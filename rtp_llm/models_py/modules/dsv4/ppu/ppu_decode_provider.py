@@ -230,6 +230,43 @@ class PpuDecodeProvider(PpuModuleProvider):
             self._mega_resources = PpuMegaMoEResources()
         self.stream_pool = PpuStreamPool()
         self._decode_attention_refs = []
+        self._dg_bf16_gemm_nt = None
+        if self._bool("DSV4_PPU_DG_BF16_SMALL_M", True):
+            try:
+                import deep_gemm
+
+                fn = getattr(deep_gemm, "bf16_gemm_nt", None)
+                if callable(fn):
+                    self._dg_bf16_gemm_nt = fn
+            except ImportError:
+                pass
+
+    def run_bf16_fp32_linear(self, default_factory, *args, **kwargs):
+        del default_factory
+        if len(args) == 2:
+            x, weight = args
+        else:
+            x = kwargs["x"]
+            weight = kwargs["weight"]
+        if (
+            self._dg_bf16_gemm_nt is not None
+            and x.is_cuda
+            and x.ndim == 2
+            and weight.ndim == 2
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and 0 < x.shape[0] <= 128
+            and weight.shape[0] % 8 == 0
+            and x.shape[1] % 64 == 0
+        ):
+            x_c = x if x.is_contiguous() else x.contiguous()
+            w_c = weight if weight.is_contiguous() else weight.contiguous()
+            out = torch.empty(
+                (x_c.shape[0], w_c.shape[0]), device=x.device, dtype=torch.float32
+            )
+            self._dg_bf16_gemm_nt(x_c, w_c, out)
+            return out
+        return torch.mm(x, weight.t(), out_dtype=torch.float32)
 
     def build_fp8_linear(self, default_factory, *args, **kwargs):
         return super().build_fp8_linear(

@@ -95,7 +95,7 @@ def _dspark_markov_argmax_stage2(
 
 
 _PARTIAL_SCRATCH = {}
-_BLOCK_N = 128
+_BLOCK_N = 256
 _BLOCK_K = 64
 _M890P_DEVICE_CACHE = {}
 

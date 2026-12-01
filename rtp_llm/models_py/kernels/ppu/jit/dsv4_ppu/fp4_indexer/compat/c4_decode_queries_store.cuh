@@ -10,6 +10,8 @@ struct C4DecodeQueriesParams {
   const void* kv_slots;
   const void* block_table;
   int64_t block_stride;
+  int64_t input_stride_q;
+  int64_t input_stride_b;
   int32_t max_blocks;
   int32_t state_entries;
   int32_t state_tokens;
@@ -39,7 +41,7 @@ __global__ __launch_bounds__(128, 4) void c4_decode_queries_store(
     if (pos < 0 || write < 0) continue;
     const auto seq = pos + 1;
     const auto* input = static_cast<const float*>(base.compress.kv_input) +
-                        (query * base.compress.batch_size + row) * Trait::kElementSize;
+                        query * params.input_stride_q + row * params.input_stride_b;
     c4_write_decode<Trait>(state + int64_t{write} * Trait::kElementSize, input);
     // The old path has a kernel boundary between queries. Retain visibility
     // for the next query and the cross-lane epilogue within this owning warp.
@@ -99,7 +101,13 @@ struct FusedC4DecodeQueriesStore {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
     TensorMatcher({-1, 4, 512}).with_dtype<float>().with_device(device).verify(state);
-    TensorMatcher({kQueries, batch, 512}).with_dtype<float>().with_device(device).verify(input);
+    auto input_sq = SymbolicSize{"input_sq"};
+    auto input_sb = SymbolicSize{"input_sb"};
+    TensorMatcher({kQueries, batch, 512})
+        .with_strides({input_sq, input_sb, 1})
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(input);
     TensorMatcher({8, 128}).with_dtype<float>().with_device(device).verify(ape);
     TensorMatcher({128}).with_dtype<float>().with_device(device).verify(weight);
     TensorMatcher({-1, 64}).with_dtype<float>().with_device(device).verify(freqs);
@@ -128,6 +136,7 @@ struct FusedC4DecodeQueriesStore {
         .positions = positions.data_ptr(), .requests = requests.data_ptr(),
         .state_slots = state_slots.data_ptr(), .kv_slots = kv_slots.data_ptr(),
         .block_table = block_table.data_ptr(), .block_stride = block_table.stride(0),
+        .input_stride_q = input.stride(0), .input_stride_b = input.stride(1),
         .max_blocks = static_cast<int32_t>(block_table.size(1)),
         .state_entries = state_entries, .state_tokens = state_tokens,
     };

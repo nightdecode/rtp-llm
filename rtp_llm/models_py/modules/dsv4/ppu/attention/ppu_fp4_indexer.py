@@ -242,10 +242,37 @@ class PpuFP4Indexer(IndexerFP8):
             raise RuntimeError("PPU DeepGEMM FP4 MQA is required")
         self._score = deep_gemm.fp8_fp4_mqa_logits
         self._score_precompiled = getattr(deep_gemm, "_C", None) is not None
+        self._dg_bf16_gemm_nt = (
+            getattr(deep_gemm, "bf16_gemm_nt", None)
+            if os.environ.get("DSV4_PPU_DG_BF16_SMALL_M", "1").strip().lower()
+            not in ("0", "false", "off")
+            else None
+        )
         self.weights_proj = (
             layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
         )
         self.weight_scale = self.softmax_scale * self.n_heads**-0.5
+
+    def _project_weights(self, x_2d: torch.Tensor) -> torch.Tensor:
+        if (
+            callable(self._dg_bf16_gemm_nt)
+            and x_2d.is_cuda
+            and x_2d.ndim == 2
+            and x_2d.dtype == torch.bfloat16
+            and self.weights_proj.dtype == torch.bfloat16
+            and 0 < x_2d.shape[0] <= 128
+            and self.weights_proj.shape[0] % 8 == 0
+            and x_2d.shape[1] % 64 == 0
+        ):
+            x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+            out = torch.empty(
+                (x_c.shape[0], self.weights_proj.shape[0]),
+                device=x_2d.device,
+                dtype=torch.bfloat16,
+            )
+            self._dg_bf16_gemm_nt(x_c, self.weights_proj, out)
+            return out
+        return F.linear(x_2d, self.weights_proj)
 
     def _gather_k_cp_sharded(self, meta):
         plan = getattr(meta, "indexer_cp_plan", None)
@@ -565,7 +592,7 @@ class PpuFP4Indexer(IndexerFP8):
         self.compressor.freqs_cis = self.freqs_cis
         self._propagate_pool_to_nested()
         try:
-            weights = F.linear(x.reshape(batch * width, -1), self.weights_proj)
+            weights = self._project_weights(x.reshape(batch * width, -1))
             self._update_decode_queries_compressor(x, start_pos, meta)
         finally:
             self._clear_nested_pool()
@@ -645,7 +672,7 @@ class PpuFP4Indexer(IndexerFP8):
             q = q.reshape(tokens, self.n_heads, 128).contiguous()
             weights = prefetched_weights
             if weights is None:
-                weights = F.linear(x.reshape(tokens, -1), self.weights_proj)
+                weights = self._project_weights(x.reshape(tokens, -1))
             q, qs, weights = quantize_q(
                 q,
                 weights,
@@ -744,7 +771,7 @@ class PpuFP4Indexer(IndexerFP8):
                     .reshape(bsz, self.n_heads, 128)
                     .contiguous()
                 )
-                weights = F.linear(x.reshape(bsz, -1), self.weights_proj)
+                weights = self._project_weights(x.reshape(bsz, -1))
                 q, qs, weights = quantize_q(
                     q,
                     weights,

@@ -36,7 +36,7 @@ def prepare_decode_indexer_overlap(
             x, start_pos, meta=metadata, position_ids=position_ids
         )
         with torch.cuda.stream(weight_stream):
-            weights = F.linear(x.reshape(batch, -1), indexer.weights_proj)
+            weights = indexer._project_weights(x.reshape(batch, -1))
         with torch.cuda.stream(query_stream):
             query_stream.wait_stream(q_producer_stream)
             query_stream.wait_stream(weight_stream)

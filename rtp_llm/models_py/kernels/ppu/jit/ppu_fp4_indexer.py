@@ -246,15 +246,55 @@ def project_compress4_decode_queries_store(
             ),
         )
         return False
-    projected = torch.empty((width, batch, 512), dtype=torch.float32, device=x.device)
+    import os
+
+    dg_bf16_nt = None
+    if os.environ.get("DSV4_PPU_DG_BF16_SMALL_M", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+    ):
+        try:
+            import deep_gemm
+
+            fn = getattr(deep_gemm, "bf16_gemm_nt", None)
+            if callable(fn):
+                dg_bf16_nt = fn
+        except ImportError:
+            pass
     if fold_projection:
-        torch.mm(
-            x.transpose(0, 1).reshape(width * batch, hidden),
-            projection_weight.t(),
-            out_dtype=torch.float32,
-            out=projected.view(width * batch, 512),
+        m_total = batch * width
+        projected_bw = torch.empty(
+            (batch, width, 512), dtype=torch.float32, device=x.device
         )
+        x_flat = x.reshape(m_total, hidden)
+        if not x_flat.is_contiguous():
+            x_flat = x_flat.contiguous()
+        if (
+            dg_bf16_nt is not None
+            and 0 < m_total <= 128
+            and x_flat.dtype == torch.bfloat16
+            and projection_weight.dtype == torch.bfloat16
+            and hidden % 64 == 0
+        ):
+            w_c = (
+                projection_weight
+                if projection_weight.is_contiguous()
+                else projection_weight.contiguous()
+            )
+            dg_bf16_nt(x_flat, w_c, projected_bw.view(m_total, 512))
+        else:
+            torch.mm(
+                x_flat,
+                projection_weight.t(),
+                out_dtype=torch.float32,
+                out=projected_bw.view(m_total, 512),
+            )
+        projected = projected_bw.transpose(0, 1)
     else:
+        projected = torch.empty(
+            (width, batch, 512), dtype=torch.float32, device=x.device
+        )
         for index in range(width):
             torch.mm(
                 x[:, index],
