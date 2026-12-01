@@ -47,6 +47,13 @@ class PpuDecodeProvider(PpuModuleProvider):
             )
 
             strategy_type = PpuDeepEPW4A8Strategy
+        if self._moe_backend == "gc_moe_w4a8":
+            from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_gc_moe_w4a8 import (
+                PpuGCMoEW4A8Strategy,
+            )
+
+            strategy_type = PpuGCMoEW4A8Strategy
+            strategy_kwargs = {"resources": self._gc_resources}
         if self._moe_backend == "megamoe":
             from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_mega_moe import (
                 PpuMegaMoEFP4Strategy,
@@ -143,9 +150,9 @@ class PpuDecodeProvider(PpuModuleProvider):
         self._moe_backend = self.execution_options.get(
             "DSV4_PPU_DECODE_MOE_BACKEND", "deepep"
         )
-        if self._moe_backend not in ("deepep", "deepep_w4a8", "megamoe"):
+        if self._moe_backend not in ("deepep", "deepep_w4a8", "megamoe", "gc_moe_w4a8"):
             raise ValueError(
-                "DSV4_PPU_DECODE_MOE_BACKEND must be deepep, deepep_w4a8 or megamoe"
+                "DSV4_PPU_DECODE_MOE_BACKEND must be deepep, deepep_w4a8, megamoe or gc_moe_w4a8"
             )
         legacy_overlap = [
             name
@@ -201,8 +208,15 @@ class PpuDecodeProvider(PpuModuleProvider):
                     "DSV4_PPU_MEGAMOE_W4A8_MAX_TOKENS must be a positive integer"
                 )
         self._mega_resources = None
+        self._gc_resources = None
         self._mega_module_name = "deep_gemm_mega"
         self._mega_fp8_module_name = "deep_gemm"
+        if self._moe_backend == "gc_moe_w4a8":
+            from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_gc_moe_w4a8 import (
+                PpuGCMoEResources,
+            )
+
+            self._gc_resources = PpuGCMoEResources()
         if self._moe_backend == "megamoe":
             package = self.execution_options.get(
                 "DSV4_PPU_MEGAMOE_PACKAGE", self._mega_module_name
