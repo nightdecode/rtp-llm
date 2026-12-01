@@ -124,17 +124,93 @@ def quant_masked_token_fp8(x, counts, programs=_SWIGLU_PROGRAMS, out=None):
     return payload, scales
 
 
+@triton.jit
+def _swiglu_masked_token_fp8_persistent(
+    gate_up,
+    payload,
+    scales,
+    counts,
+    in_e,
+    in_m,
+    out_e,
+    out_m,
+    sc_e,
+    H: tl.constexpr,
+    LIMIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    EXPERTS_POW2: tl.constexpr,
+):
+    """Distribute valid expert rows across a bounded persistent grid via device prefix-sum."""
+    offs_e = tl.arange(0, EXPERTS_POW2)
+    cnts = tl.load(counts + offs_e, mask=offs_e < NUM_EXPERTS, other=0)
+    ends = tl.cumsum(cnts, axis=0)
+    starts = ends - cnts
+    total = tl.sum(cnts)
+    col = tl.arange(0, BLOCK)
+    mask = col < H
+    for work in tl.range(tl.program_id(0), total, tl.num_programs(0)):
+        expert = tl.sum((ends <= work).to(tl.int32))
+        row = work - tl.sum(tl.where(offs_e == expert, starts, 0))
+        base = gate_up + expert.to(tl.int64) * in_e + row.to(tl.int64) * in_m
+        gate = tl.load(base + col, mask, 0).to(tl.float32)
+        up = tl.load(base + H + col, mask, 0).to(tl.float32)
+        if LIMIT > 0:
+            gate = tl.minimum(gate, LIMIT)
+            up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+        value = ((gate * tl.sigmoid(gate)) * up).to(tl.bfloat16).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(value), 0), 1.0e-4)
+        quant = tl.minimum(tl.maximum(value * tl.div_rn(448.0, amax), -448.0), 448.0)
+        out = payload + expert.to(tl.int64) * out_e + row.to(tl.int64) * out_m
+        tl.store(out + col, quant, mask)
+        tl.store(scales + expert.to(tl.int64) * sc_e + row, amax / 448.0)
+
+
+# Persistent grid size (8 CTAs/CU on 39-CU ZW-M890P -> 312 programs).
+# Verified bit-exact on ZW-M890P vs 2D grid: -11% (bs=8 uni), -28% (bs=8 skewed),
+# -32% (bs=24 skewed: 24.90 -> 17.02 us), and parity on bs=64 skewed (38.79 vs 38.21 us).
+_SWIGLU_PERSISTENT_CTAS_PER_SM = 8
+
+
 def swiglu_masked_token_fp8(gate_up, counts, swiglu_limit=None, programs=None, out=None):
     """[E, M, 2H] BF16 gate|up -> ([E, M, H] E4M3, [E, M, 1] FP32); valid rows only."""
     e, m, two_h = gate_up.shape
-    if programs is None:
-        programs = _default_swiglu_programs(m)
     h = two_h // 2
     if out is None:
         payload = torch.empty((e, m, h), dtype=torch.float8_e4m3fn, device=gate_up.device)
         scales = torch.empty((e, m, 1), dtype=torch.float32, device=gate_up.device)
     else:
         payload, scales = out
+    use_persistent = (
+        programs is None
+        and not os.environ.get("DSV4_PPU_SWIGLU_MASKED_PROGRAMS")
+        and os.environ.get("DSV4_PPU_SWIGLU_MASKED_PERSISTENT", "1").strip().lower()
+        not in ("0", "false", "off")
+        and 0 < e <= 64
+    )
+    if use_persistent:
+        sm_count = torch.cuda.get_device_properties(gate_up.device).multi_processor_count
+        grid_n = max(sm_count * _SWIGLU_PERSISTENT_CTAS_PER_SM, 1)
+        _swiglu_masked_token_fp8_persistent[(grid_n,)](
+            gate_up,
+            payload,
+            scales,
+            counts,
+            gate_up.stride(0),
+            gate_up.stride(1),
+            payload.stride(0),
+            payload.stride(1),
+            scales.stride(0),
+            H=h,
+            LIMIT=float(swiglu_limit or 0.0),
+            BLOCK=triton.next_power_of_2(h),
+            NUM_EXPERTS=e,
+            EXPERTS_POW2=triton.next_power_of_2(e),
+            num_warps=4,
+        )
+        return payload, scales
+    if programs is None:
+        programs = _default_swiglu_programs(m)
     _swiglu_masked_token_fp8[(programs, e)](
         gate_up,
         payload,

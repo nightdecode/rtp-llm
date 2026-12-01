@@ -713,19 +713,20 @@ def run_fused_compress_kv_write(
         seq_start_per_req = positions
         cu_seq_per_req = positions
 
-    hca_split_max_n = int(os.environ.get("DSV4_PPU_HCA_SPLIT_MAX_N", "512"))
+    hca_split_max_n = int(os.environ.get("DSV4_PPU_HCA_SPLIT_MAX_N", "0"))
+    raw_dtype_ok = disable_raw_path or (
+        kv_raw.dtype == state_cache.dtype
+        and score_raw.dtype == state_cache.dtype
+    )
     if (
-        (disable_raw_path or (
-            is_decode and batched
-            and kv_raw.dtype == state_cache.dtype
-            and score_raw.dtype == state_cache.dtype
-        ))
+        raw_dtype_ok
         and head_dim == 512
         and rope_head_dim == 64
         and compress_ratio == 128
         and not overlap
         and state_width == 512
-        and 0 < N <= hca_split_max_n
+        and N > 0
+        and (hca_split_max_n <= 0 or N <= hca_split_max_n)
         and hca_split
     ):
         from rtp_llm.models_py.kernels.ppu.attention.ppu_hca_split import hca_decode_split
@@ -734,9 +735,11 @@ def run_fused_compress_kv_write(
             state_cache, token_to_req_indices, positions, block_table,
             rms_norm_weight, rms_norm_eps, cos_sin_cache, kv_slot_mapping,
             kv_cache, state_tokens_per_block,
-            raw_kv=kv_raw if batched else None,
-            raw_score=score_raw if batched else None,
-            ape=ape if batched else None,
+            raw_kv=None if disable_raw_path else kv_raw,
+            raw_score=None if disable_raw_path else score_raw,
+            ape=None if disable_raw_path else ape,
+            seq_start=seq_start,
+            n_raw=n_raw,
             starts=seq_start_per_req if batched else None,
             cu=cu_seq_per_req if batched else None,
         )

@@ -8,14 +8,23 @@ from rtp_llm.models_py.modules.dsv4.fp8._compressor_vllm_triton import (
 )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "TABLE_STRIDE",
+        "RAW_KV_STRIDE",
+        "RAW_SCORE_STRIDE",
+        "seq_start",
+        "n_raw",
+        "NUM_STATE_BLOCKS",
+    ]
+)
 def _hca_compress_columns(state, reqs, positions, table, compressed,
-                          raw_kv, raw_score, ape, starts, cu,
+                          raw_kv, raw_score, ape, seq_start, n_raw, starts, cu,
                           STATE_STRIDE: tl.constexpr, ROW_STRIDE: tl.constexpr,
-                          TABLE_STRIDE: tl.constexpr, STATE_BLOCK: tl.constexpr,
-                          RING: tl.constexpr, NUM_STATE_BLOCKS: tl.constexpr,
-                          RAW: tl.constexpr,
-                          RAW_KV_STRIDE: tl.constexpr, RAW_SCORE_STRIDE: tl.constexpr,
+                          TABLE_STRIDE, STATE_BLOCK: tl.constexpr,
+                          RING: tl.constexpr, NUM_STATE_BLOCKS,
+                          RAW: tl.constexpr, BATCHED: tl.constexpr,
+                          RAW_KV_STRIDE, RAW_SCORE_STRIDE,
                           APE_STRIDE: tl.constexpr,
                           TRAP_INVALID_KV_ACCESS: tl.constexpr,
                           BLOCK_C: tl.constexpr):
@@ -26,17 +35,23 @@ def _hca_compress_columns(state, reqs, positions, table, compressed,
     req = tl.load(reqs + token).to(tl.int64)
     pos = position - 127 + tl.arange(0, 128)
     use_raw = tl.full((128,), False, tl.int1)
+    raw_row = tl.zeros((128,), dtype=tl.int64)
     if RAW:
-        start = tl.load(starts + req).to(tl.int64)
-        lo = tl.load(cu + req).to(tl.int64)
-        hi = tl.load(cu + req + 1).to(tl.int64)
-        offset = pos - start
-        use_raw = (pos >= 0) & (offset >= 0) & (offset < hi - lo)
-        raw_row = tl.where(use_raw, lo + offset, 0)
+        if BATCHED:
+            start = tl.load(starts + req).to(tl.int64)
+            lo = tl.load(cu + req).to(tl.int64)
+            hi = tl.load(cu + req + 1).to(tl.int64)
+            offset = pos - start
+            use_raw = (pos >= 0) & (offset >= 0) & (offset < hi - lo)
+            raw_row = tl.where(use_raw, lo + offset, 0)
+        else:
+            offset = pos - seq_start.to(tl.int64)
+            use_raw = (pos >= 0) & (offset >= 0) & (offset < n_raw.to(tl.int64))
+            raw_row = tl.where(use_raw, offset, 0)
     use_cache = (pos >= 0) & ~use_raw
     block = tl.load(table + req * TABLE_STRIDE + (pos // STATE_BLOCK) % TABLE_STRIDE,
                     mask=use_cache, other=0).to(tl.int64)
-    if tl.max((block >= NUM_STATE_BLOCKS).to(tl.int32), axis=0) != 0:
+    if tl.max((use_cache & (block >= NUM_STATE_BLOCKS)).to(tl.int32), axis=0) != 0:
         _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
     cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     valid = use_cache & (block > 0)
@@ -55,14 +70,14 @@ def _hca_compress_columns(state, reqs, positions, table, compressed,
         kv = tl.load(ptr, mask=valid[:, None], other=0)
         score = tl.load(ptr + 512, mask=valid[:, None], other=float('-inf'))
     value = tl.sum(kv * tl.softmax(score, dim=0), axis=0)
-    tl.store(compressed + token * 512 + cols, value)
+    tl.store(compressed + token.to(tl.int64) * 512 + cols, value)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["KV_STRIDE", "NUM_KV_BLOCKS"])
 def _hca_normalize_store(compressed, positions, weight, cache_cs, slots, cache,
                          EPS: tl.constexpr, CS_STRIDE: tl.constexpr,
-                         KV_BLOCK: tl.constexpr, KV_STRIDE: tl.constexpr,
-                         NUM_KV_BLOCKS: tl.constexpr,
+                         KV_BLOCK: tl.constexpr, KV_STRIDE,
+                         NUM_KV_BLOCKS,
                          TRAP_INVALID_KV_ACCESS: tl.constexpr):
     token = tl.program_id(0)
     position = tl.load(positions + token).to(tl.int64)
@@ -75,7 +90,7 @@ def _hca_normalize_store(compressed, positions, weight, cache_cs, slots, cache,
     if block >= NUM_KV_BLOCKS:
         _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS)
     cols = tl.arange(0, 512)
-    value = tl.load(compressed + token * 512 + cols)
+    value = tl.load(compressed + token.to(tl.int64) * 512 + cols)
     w = tl.load(weight + cols)
     variance = tl.sum(value * value, axis=0) / 512
     norm = value * (1.0 / tl.sqrt(variance + EPS)) * w
@@ -114,7 +129,13 @@ _HCA_BLOCK_C = 512 // _HCA_COL_SPLITS
 _SCRATCH_BY_DEVICE = {}
 
 
+_PERSISTENT_SCRATCH_MAX_TOKENS = 1024
+
+
 def _get_hca_scratch(device, tokens):
+    if tokens > _PERSISTENT_SCRATCH_MAX_TOKENS:
+        # Large prefill chunks use transient scratch to avoid pinning giant buffers.
+        return torch.empty((tokens, 512), device=device, dtype=torch.float32)
     buf = _SCRATCH_BY_DEVICE.get(device)
     if buf is not None and buf.shape[0] >= tokens:
         return buf[:tokens]
@@ -128,18 +149,21 @@ def _get_hca_scratch(device, tokens):
 
 def hca_decode_split(state, reqs, positions, table, weight, eps, cs, slots, cache,
                      state_tokens_per_block, *, raw_kv=None, raw_score=None,
-                     ape=None, starts=None, cu=None):
+                     ape=None, seq_start=0, n_raw=0, starts=None, cu=None):
     use_raw = raw_kv is not None
+    batched = use_raw and starts is not None and cu is not None
     if not use_raw:
         raw_kv = raw_score = ape = state
+    if not batched:
         starts = cu = positions
     n = positions.numel()
     scratch = _get_hca_scratch(state.device, n)
     _hca_compress_columns[(n, _HCA_COL_SPLITS)](
-        state, reqs, positions, table, scratch, raw_kv, raw_score, ape, starts, cu,
+        state, reqs, positions, table, scratch, raw_kv, raw_score, ape,
+        int(seq_start), int(n_raw), starts, cu,
         state.stride(0), state.stride(1),
         table.stride(0), state_tokens_per_block, state.shape[1], state.shape[0],
-        use_raw, raw_kv.stride(0), raw_score.stride(0), ape.stride(0),
+        use_raw, batched, raw_kv.stride(0), raw_score.stride(0), ape.stride(0),
         TRAP_INVALID_KV_ACCESS=True, BLOCK_C=_HCA_BLOCK_C, num_warps=4)
     _hca_normalize_store[(n,)](
         scratch, positions, weight, cs, slots, cache, eps, cs.stride(0),
