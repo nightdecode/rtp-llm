@@ -36,6 +36,7 @@ def _module(kind, arch, parameter=0, canonical_topk=False):
             f"FusedNormRopeKernel<fp32_t,128,64,{parameter},{pdl}>::forward_fp4",
         ),
         "topk": ("topk_prefill_bf16.cuh", "TopKPrefillBF16Kernel::transform"),
+        "topk_bf16_512": ("topk_decode_bf16_512.cuh", "FastTopKDecodeBF16Kernel::transform"),
         "topk_checked": (
             "topk_prefill_bf16_checked.cuh",
             "TopKPrefillBF16CheckedKernel::transform",
@@ -47,6 +48,7 @@ def _module(kind, arch, parameter=0, canonical_topk=False):
     if kind in (
         "store",
         "topk",
+        "topk_bf16_512",
         "topk_checked",
         "compress_decode",
         "compress_decode_store",
@@ -515,6 +517,18 @@ def topk_bf16(scores, starts, ends, out):
         _checked_bf16_topk(scores, starts, ends, out)
         return canonicalize_topk_indices(out)
     if not scores.shape[0]:
+        return out
+    import os
+
+    if (
+        out.shape[1] == 512
+        and scores.shape[1] <= 16384
+        and os.environ.get("DSV4_PPU_FAST_TOPK_BF16_512", "1").strip().lower()
+        not in ("0", "false", "off")
+    ):
+        _module(
+            "topk_bf16_512", torch.cuda.get_device_capability(scores.device), 512
+        ).forward(scores, starts, ends, out)
         return out
     pages = _identity_page(scores.device).expand(scores.shape[0], 1)
     _module(
