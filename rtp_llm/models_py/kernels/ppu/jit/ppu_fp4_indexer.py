@@ -510,19 +510,13 @@ def topk_bf16(scores, starts, ends, out):
 
     if scores.dtype != torch.bfloat16 or scores.shape[1] >= 2**31:
         raise ValueError("BF16 TopK requires BF16 scores with fewer than 2**31 columns")
-    # A 1M prompt has 250K compressed candidates. The vendor two-pass
-    # implementation is not safe for these widths; use checked selection.
-    # The vendor launcher also selects its streaming kernel by row stride.
-    if scores.shape[1] > 16384 or scores.stride(0) > 32768:
-        _checked_bf16_topk(scores, starts, ends, out)
-        return canonicalize_topk_indices(out)
     if not scores.shape[0]:
         return out
     import os
 
     if (
         out.shape[1] == 512
-        and scores.shape[1] <= 16384
+        and scores.shape[1] <= 262144
         and os.environ.get("DSV4_PPU_FAST_TOPK_BF16_512", "1").strip().lower()
         not in ("0", "false", "off")
     ):
@@ -530,6 +524,12 @@ def topk_bf16(scores, starts, ends, out):
             "topk_bf16_512", torch.cuda.get_device_capability(scores.device), 512
         ).forward(scores, starts, ends, out)
         return out
+    # A 1M prompt has 250K compressed candidates. The vendor two-pass
+    # implementation is not safe for these widths; use checked selection.
+    # The vendor launcher also selects its streaming kernel by row stride.
+    if scores.shape[1] > 16384 or scores.stride(0) > 32768:
+        _checked_bf16_topk(scores, starts, ends, out)
+        return canonicalize_topk_indices(out)
     pages = _identity_page(scores.device).expand(scores.shape[0], 1)
     _module(
         "topk", torch.cuda.get_device_capability(scores.device), out.shape[1]

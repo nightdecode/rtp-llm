@@ -97,6 +97,6 @@
     "compat/c4_decode_store.cuh": "de2e14f5bb41ce8b247c79463b96b4cf3c107cb107f078d600e0df49ef24ccb9",
     "compat/c4_decode_queries_store.cuh": "207fd68295477e0a6dcb90bfa1692d0e86c7b94c1c1586d4821d6937cd97d771",
     "compat/mtp_input_quant.cuh": "c0b28ed3cec65cc2aab2f40d7b7aa3e971408043fab98e8dcd10cf011a066412",
-    "compat/topk_decode_bf16_512.cuh": "9f69a9f4f46396efb9ec23e0a738d189bfeb6e433e2b46467ccc73270af44e61"
+    "compat/topk_decode_bf16_512.cuh": "3c6d46ed76df1bffcd79b280acb40b9122beb2bc889b29c2c3940535d5575d88"
   }
 }

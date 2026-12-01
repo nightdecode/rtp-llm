@@ -20,6 +20,8 @@ constexpr uint32_t kWarps = kThreads / 32;
 constexpr uint32_t kHiBins = 4096;  // top 12 bits of ordered BF16
 constexpr uint32_t kLoBins = 16;    // low 4 bits of ordered BF16
 constexpr uint32_t kMax1Pass = 16384;
+constexpr uint32_t kMaxStream = 262144;
+constexpr uint32_t kEqCacheCap = 2048;
 
 SGL_DEVICE __forceinline__ uint16_t bf16_to_ordered_u16(__nv_bfloat16 b) {
   const uint16_t u = __bfloat16_as_ushort(b);
@@ -268,6 +270,258 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
   row_out[tx] = val;
 }
 
+// Two-pass streaming exact 12+4-bit BF16 radix TopK-512 for wide contexts (16384 < cols <= 262144,
+// covering 64K..1M raw tokens at C4 compression). Same 512-thread / 18.5 KB SMEM footprint (4 CTAs/CU)
+// with zero register spills; reuses s_hist[4096] after Pass 1 to cache up to 2048 hi_thr candidates
+// so Pass 3 avoids a third global read in the common case, falling back cleanly for massive ties.
+__global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_streaming_kernel(
+    const __nv_bfloat16* __restrict__ scores,
+    const int32_t* __restrict__ row_starts,
+    const int32_t* __restrict__ row_ends,
+    int32_t* __restrict__ out_indices,
+    int64_t score_stride) {
+  const uint32_t row = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx & 31u;
+  const uint32_t warp = tx >> 5;
+
+  const int32_t rstart = row_starts[row];
+  const int32_t rend = row_ends[row];
+  const uint32_t length = rend > rstart ? static_cast<uint32_t>(rend - rstart) : 0u;
+  const __nv_bfloat16* row_scores = scores + static_cast<int64_t>(row) * score_stride + rstart;
+  int32_t* row_out = out_indices + static_cast<int64_t>(row) * kTopK;
+
+  if (length <= kTopK) {
+    row_out[tx] = (tx < length) ? static_cast<int32_t>(tx) : -1;
+    return;
+  }
+
+  __shared__ uint32_t s_hist[kHiBins];      // 16 KB (reused after Pass 1 as 2048 idx + 2048 lo)
+  __shared__ uint32_t s_lo_hist[kLoBins];   // 64 B
+  __shared__ uint32_t s_warp_sum[kWarps];   // 64 B
+  __shared__ uint32_t s_hi_thr;
+  __shared__ uint32_t s_above_hi;
+  __shared__ uint32_t s_hi_cnt;
+  __shared__ uint32_t s_lo_thr;
+  __shared__ uint32_t s_above_lo;
+  __shared__ uint32_t s_cnt_gt;
+  __shared__ uint32_t s_cnt_eq;
+  __shared__ uint32_t s_eq_buf_cnt;
+  __shared__ int32_t s_out[kTopK];          // 2 KB (total ~18.5 KB -> 4 CTAs/CU on M890P)
+
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  reinterpret_cast<uint4*>(s_hist)[tx * 2] = z4;
+  reinterpret_cast<uint4*>(s_hist)[tx * 2 + 1] = z4;
+  if (tx < kLoBins) s_lo_hist[tx] = 0u;
+  if (tx == 0u) {
+    s_cnt_gt = 0u;
+    s_cnt_eq = 0u;
+    s_eq_buf_cnt = 0u;
+  }
+  __syncthreads();
+
+  const uint4* row_u4 = reinterpret_cast<const uint4*>(row_scores);
+  const bool aligned16 = (reinterpret_cast<uintptr_t>(row_scores) & 15u) == 0u;
+
+  // Pass 1: streaming 12-bit histogram (zero local-memory spill for any length).
+  for (uint32_t chunk_base = 0u; chunk_base < length; chunk_base += 4096u) {
+    const uint32_t gbase = chunk_base + tx * 8u;
+    if (gbase + 8u <= length && aligned16) {
+      const uint4 v = row_u4[(chunk_base >> 3) + tx];
+      const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(&v);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        atomicAdd(&s_hist[bf16_to_ordered_u16(bp[j]) >> 4], 1u);
+      }
+    } else if (gbase < length) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t idx = gbase + static_cast<uint32_t>(j);
+        if (idx < length) {
+          atomicAdd(&s_hist[bf16_to_ordered_u16(row_scores[idx]) >> 4], 1u);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // Pass 1 prefix scan over 4096 bins.
+  const uint4 h0 = reinterpret_cast<const uint4*>(s_hist)[tx * 2];
+  const uint4 h1 = reinterpret_cast<const uint4*>(s_hist)[tx * 2 + 1];
+  const uint32_t orig[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+  const uint32_t tsum = orig[0] + orig[1] + orig[2] + orig[3] + orig[4] + orig[5] + orig[6] + orig[7];
+  const uint32_t w_inc = warp_scan_inc(tsum, lane);
+  if (lane == 31u) s_warp_sum[warp] = w_inc;
+  __syncthreads();
+  if (warp == 0u) {
+    uint32_t ws = (lane < kWarps) ? s_warp_sum[lane] : 0u;
+    ws = warp_scan_inc(ws, lane);
+    if (lane < kWarps) s_warp_sum[lane] = ws;
+  }
+  __syncthreads();
+  uint32_t pref = ((warp > 0u) ? s_warp_sum[warp - 1u] : 0u) + (w_inc - tsum);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    pref += orig[i];
+    const uint32_t above = length - pref;
+    if (above < kTopK && above + orig[i] >= kTopK) {
+      s_hi_thr = tx * 8u + static_cast<uint32_t>(i);
+      s_above_hi = above;
+      s_hi_cnt = orig[i];
+    }
+  }
+  __syncthreads();
+
+  const uint32_t hi_thr = s_hi_thr;
+  const uint32_t need_from_hi = kTopK - s_above_hi;
+  const bool cache_eq = (s_hi_cnt <= kEqCacheCap);
+
+  // Pass 2: emit > hi_thr, build 4-bit low histogram, and cache == hi_thr candidates in s_hist.
+  for (uint32_t chunk_base = 0u; chunk_base < length; chunk_base += 4096u) {
+    const uint32_t gbase = chunk_base + tx * 8u;
+    if (gbase + 8u <= length && aligned16) {
+      const uint4 v = row_u4[(chunk_base >> 3) + tx];
+      const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(&v);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t idx = gbase + static_cast<uint32_t>(j);
+        const uint32_t k = bf16_to_ordered_u16(bp[j]);
+        const uint32_t b = k >> 4;
+        if (b > hi_thr) {
+          const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
+          if (pos < kTopK) s_out[pos] = static_cast<int32_t>(idx);
+        } else if (b == hi_thr) {
+          const uint32_t lo = k & 0xFu;
+          atomicAdd(&s_lo_hist[lo], 1u);
+          if (cache_eq) {
+            const uint32_t epos = atomicAdd(&s_eq_buf_cnt, 1u);
+            if (epos < kEqCacheCap) {
+              s_hist[epos] = idx;
+              s_hist[kEqCacheCap + epos] = lo;
+            }
+          }
+        }
+      }
+    } else if (gbase < length) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t idx = gbase + static_cast<uint32_t>(j);
+        if (idx < length) {
+          const uint32_t k = bf16_to_ordered_u16(row_scores[idx]);
+          const uint32_t b = k >> 4;
+          if (b > hi_thr) {
+            const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
+            if (pos < kTopK) s_out[pos] = static_cast<int32_t>(idx);
+          } else if (b == hi_thr) {
+            const uint32_t lo = k & 0xFu;
+            atomicAdd(&s_lo_hist[lo], 1u);
+            if (cache_eq) {
+              const uint32_t epos = atomicAdd(&s_eq_buf_cnt, 1u);
+              if (epos < kEqCacheCap) {
+                s_hist[epos] = idx;
+                s_hist[kEqCacheCap + epos] = lo;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0u) {
+    const uint32_t cl = (lane < kLoBins) ? s_lo_hist[lane] : 0u;
+    const uint32_t l_inc = warp_scan_inc(cl, lane);
+    const uint32_t total_hi = __shfl_sync(0xFFFFFFFFu, l_inc, 15);
+    const uint32_t above_lo = total_hi - l_inc;
+    if (lane < kLoBins && above_lo < need_from_hi && above_lo + cl >= need_from_hi) {
+      s_lo_thr = lane;
+      s_above_lo = above_lo;
+    }
+  }
+  __syncthreads();
+
+  const uint32_t lo_thr = s_lo_thr;
+  const uint32_t full_thr = (hi_thr << 4) | lo_thr;
+  const uint32_t base_eq_out = s_above_hi + s_above_lo;
+  const uint32_t need_eq = kTopK - base_eq_out;
+
+  if (cache_eq) {
+    const uint32_t n_eq = s_eq_buf_cnt;
+    for (uint32_t p = tx; p < n_eq; p += kThreads) {
+      const uint32_t idx = s_hist[p];
+      const uint32_t lo = s_hist[kEqCacheCap + p];
+      if (lo > lo_thr) {
+        const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
+        if (pos < kTopK) s_out[pos] = static_cast<int32_t>(idx);
+      } else if (lo == lo_thr) {
+        const uint32_t pos = atomicAdd(&s_cnt_eq, 1u);
+        if (pos < need_eq) s_out[base_eq_out + pos] = static_cast<int32_t>(idx);
+      }
+    }
+  } else {
+    for (uint32_t chunk_base = 0u; chunk_base < length; chunk_base += 4096u) {
+      const uint32_t gbase = chunk_base + tx * 8u;
+      if (gbase + 8u <= length && aligned16) {
+        const uint4 v = row_u4[(chunk_base >> 3) + tx];
+        const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const uint32_t idx = gbase + static_cast<uint32_t>(j);
+          const uint32_t k = bf16_to_ordered_u16(bp[j]);
+          if ((k >> 4) == hi_thr) {
+            if (k > full_thr) {
+              const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
+              if (pos < kTopK) s_out[pos] = static_cast<int32_t>(idx);
+            } else if (k == full_thr) {
+              const uint32_t pos = atomicAdd(&s_cnt_eq, 1u);
+              if (pos < need_eq) s_out[base_eq_out + pos] = static_cast<int32_t>(idx);
+            }
+          }
+        }
+      } else if (gbase < length) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const uint32_t idx = gbase + static_cast<uint32_t>(j);
+          if (idx < length) {
+            const uint32_t k = bf16_to_ordered_u16(row_scores[idx]);
+            if ((k >> 4) == hi_thr) {
+              if (k > full_thr) {
+                const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
+                if (pos < kTopK) s_out[pos] = static_cast<int32_t>(idx);
+              } else if (k == full_thr) {
+                const uint32_t pos = atomicAdd(&s_cnt_eq, 1u);
+                if (pos < need_eq) s_out[base_eq_out + pos] = static_cast<int32_t>(idx);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  int32_t val = s_out[tx];
+#pragma unroll
+  for (int size = 2; size <= static_cast<int>(kTopK); size <<= 1) {
+#pragma unroll
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      int32_t other;
+      if (stride < 32) {
+        other = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
+      } else {
+        s_out[tx] = val;
+        __syncthreads();
+        other = s_out[tx ^ stride];
+        __syncthreads();
+      }
+      const bool take_min = ((static_cast<int>(tx) & size) == 0) == ((static_cast<int>(tx) & stride) == 0);
+      val = take_min ? min(val, other) : max(val, other);
+    }
+  }
+  row_out[tx] = val;
+}
+
 }  // namespace fast_topk512
 
 struct FastTopKDecodeBF16Kernel {
@@ -291,7 +545,7 @@ struct FastTopKDecodeBF16Kernel {
     if (!batch_size) return;
     const int64_t score_cols = scores.size(1);
     const int64_t score_stride = S.unwrap();
-    RuntimeCheck(score_cols <= fast_topk512::kMax1Pass, "FastTopKDecodeBF16Kernel supports at most 16384 columns");
+    RuntimeCheck(score_cols <= fast_topk512::kMaxStream, "FastTopKDecodeBF16Kernel supports at most 262144 columns");
 
     const auto* scores_ptr = static_cast<const __nv_bfloat16*>(scores.data_ptr());
     const auto* starts_ptr = static_cast<const int32_t*>(row_starts.data_ptr());
@@ -307,9 +561,12 @@ struct FastTopKDecodeBF16Kernel {
     } else if (score_cols <= 12288) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
           fast_topk512::fast_topk512_bf16_kernel<3>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
-    } else {
+    } else if (score_cols <= fast_topk512::kMax1Pass) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
           fast_topk512::fast_topk512_bf16_kernel<4>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+    } else {
+      LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
+          fast_topk512::fast_topk512_bf16_streaming_kernel, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
     }
   }
 };
