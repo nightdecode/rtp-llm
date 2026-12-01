@@ -175,6 +175,20 @@ class PpuGate(Gate):
             **kwargs,
         )
         self._fuse_padding = getattr(platform_provider, "_decode_fusions", False)
+        self._mega_gate_fn = None
+        if (
+            self._fuse_padding
+            and getattr(platform_provider, "_moe_backend", None) == "gc_moe_w4a8"
+            and options.get("DSV4_PPU_MEGA_GATE", "1") != "0"
+        ):
+            try:
+                import deep_gemm
+
+                fn = getattr(deep_gemm, "bf16_mega_gate", None)
+                if callable(fn):
+                    self._mega_gate_fn = fn
+            except ImportError:
+                pass
 
     def forward(self, x, input_ids=None, *, include_route_scale=True):
         result = self._fused_forward(x, input_ids, include_route_scale, None)
@@ -205,8 +219,56 @@ class PpuGate(Gate):
             from rtp_llm.models_py.kernels.ppu.moe.ppu_gate_padding import gate_with_padding
 
             x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
-            scores = self._bf16_fp32_linear(x_bf16, self._weight_bf16()).float()
             scale = float(self.route_scale) if include_route_scale else 1.0
+            if (
+                not self.hash
+                and self._mega_gate_fn is not None
+                and x_bf16.ndim == 2
+                and x_bf16.shape[1] % 256 == 0
+                and self.weight.shape[0] <= 512
+                and self.weight.shape[0] % 8 == 0
+                and (
+                    active_token_mask is None
+                    or (
+                        active_token_mask.is_cuda
+                        and active_token_mask.dtype == torch.bool
+                        and active_token_mask.shape == (x_bf16.shape[0],)
+                    )
+                )
+            ):
+                x_contig = x_bf16 if x_bf16.is_contiguous() else x_bf16.contiguous()
+                w_bf16 = self._weight_bf16()
+                if not w_bf16.is_contiguous():
+                    w_bf16 = w_bf16.contiguous()
+                bias_f32 = (
+                    self.bias
+                    if self.bias.dtype == torch.float32 and self.bias.is_contiguous()
+                    else self.bias.float().contiguous()
+                )
+                mask_arg = (
+                    None
+                    if active_token_mask is None
+                    else (
+                        active_token_mask
+                        if active_token_mask.is_contiguous()
+                        else active_token_mask.contiguous()
+                    )
+                )
+                topk_idx, topk_weights = self._mega_gate_fn(
+                    x_contig,
+                    w_bf16,
+                    self.topk,
+                    False,
+                    0,
+                    scale,
+                    0,
+                    "sqrtsoftplus",
+                    mask=mask_arg,
+                    bias=bias_f32,
+                )
+                return topk_weights, topk_idx
+
+            scores = self._bf16_fp32_linear(x_bf16, self._weight_bf16()).float()
             if self.hash:
                 from rtp_llm.models_py.kernels.ppu.moe.ppu_hash_gate import (
                     hash_gate_with_padding,
