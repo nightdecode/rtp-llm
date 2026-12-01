@@ -357,12 +357,24 @@ def paged_score_schedule(lengths, page_size, heads):
 
 
 def paged_score(
-    q, q_scales, weights, cache, block_table, lengths, max_context, schedule=None
+    q,
+    q_scales,
+    weights,
+    cache,
+    block_table,
+    lengths,
+    max_context,
+    schedule=None,
+    *,
+    bt_flat=None,
+    return_bf16=False,
 ):
-    """Read native FP4 pages directly and retain FP32 Decode logits.
+    """Read native FP4 pages directly and retain FP32 (or optional BF16) Decode logits.
 
     ``schedule`` is an optional ``paged_score_schedule`` result for the same
     ``lengths`` and page size, shared by the CSA layers of one step.
+    ``bt_flat`` optionally supplies a pre-expanded ``[B*next_n, *]`` int32 block
+    table so multi-layer callers avoid repeated ``repeat_interleave`` copies.
     """
     import deep_gemm
 
@@ -388,11 +400,12 @@ def paged_score(
         q_flat = q.reshape(tokens, 1, heads, 64).contiguous()
         qs_flat = q_scales.reshape(tokens, 1, heads).contiguous()
         lens_flat = lengths.reshape(tokens, 1).contiguous()
-        bt_flat = (
-            block_table.contiguous()
-            if next_n == 1
-            else block_table.repeat_interleave(next_n, dim=0).contiguous()
-        )
+        if bt_flat is None:
+            bt_flat = (
+                block_table.contiguous()
+                if next_n == 1
+                else block_table.repeat_interleave(next_n, dim=0).contiguous()
+            )
         w_bf16 = weights.reshape(tokens, heads).to(torch.bfloat16).contiguous()
         indices = _query_indices(tokens, q.device)
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
@@ -405,6 +418,8 @@ def paged_score(
             max_context,
             indices=indices,
         )
+        if return_bf16 and logits.dtype == torch.bfloat16:
+            return logits
         return logits.float() if logits.dtype != torch.float32 else logits
     return deep_gemm.fp8_fp4_paged_mqa_logits(
         (q.contiguous(), q_scales.contiguous()),

@@ -1,7 +1,13 @@
 """PPU FP4 Indexer, retaining RTP's instance and pool lifecycle."""
 
+import os
+
 import torch
 import torch.nn.functional as F
+
+_DECODE_INDEXER_BF16_TOPK = os.environ.get(
+    "DSV4_PPU_DECODE_INDEXER_BF16_TOPK", "1"
+).strip().lower() not in ("0", "false", "off")
 from rtp_llm.models_py.distributed.collective_torch import Group, all_gather
 from rtp_llm.models_py.kernels.ppu.attention.ppu_fp4_indexer_cache import (
     build_decode_plan,
@@ -604,7 +610,13 @@ class PpuFP4Indexer(IndexerFP8):
         lengths = lengths.reshape(batch, width).to(torch.int32).contiguous()
         table = self._kv_block_table[:batch].to(torch.int32).contiguous()
         schedule = paged_score_schedule(lengths, self._kv_pool_view.shape[1], self.n_heads)
-        inputs = (lengths, table, schedule, score_width)
+        bt_flat = (
+            table
+            if width == 1
+            else table.repeat_interleave(width, dim=0).contiguous()
+        )
+        starts_zeros = torch.zeros((tokens,), dtype=torch.int32, device=lengths.device)
+        inputs = (lengths, table, schedule, score_width, bt_flat, starts_zeros)
         if key is not None:
             step_cache[key] = inputs
         return inputs
@@ -643,8 +655,8 @@ class PpuFP4Indexer(IndexerFP8):
             )
             if prefetched_weights is None:
                 self._update_decode_queries_compressor(x, start_pos, meta)
-            lengths, table, schedule, score_width = self._decode_score_inputs(
-                meta, batch, width, step_cache
+            lengths, table, schedule, score_width, bt_flat, starts_zeros = (
+                self._decode_score_inputs(meta, batch, width, step_cache)
             )
             logits = paged_score(
                 q.reshape(batch, width, self.n_heads, 64),
@@ -655,13 +667,23 @@ class PpuFP4Indexer(IndexerFP8):
                 lengths,
                 score_width,
                 schedule=schedule,
+                bt_flat=bt_flat,
+                return_bf16=_DECODE_INDEXER_BF16_TOPK,
             )
-            topk_decode(
-                logits.reshape(tokens, score_width),
-                lengths.reshape(tokens),
-                out_topk_buffer.reshape(tokens, self.index_topk),
-                canonical_in_kernel=getattr(self, "_fuse_topk_order", False),
-            )
+            if logits.dtype == torch.bfloat16:
+                topk_bf16(
+                    logits.reshape(tokens, score_width),
+                    starts_zeros,
+                    lengths.reshape(tokens),
+                    out_topk_buffer.reshape(tokens, self.index_topk),
+                )
+            else:
+                topk_decode(
+                    logits.reshape(tokens, score_width),
+                    lengths.reshape(tokens),
+                    out_topk_buffer.reshape(tokens, self.index_topk),
+                    canonical_in_kernel=getattr(self, "_fuse_topk_order", False),
+                )
             return out_topk_buffer
         finally:
             self._clear_nested_pool()

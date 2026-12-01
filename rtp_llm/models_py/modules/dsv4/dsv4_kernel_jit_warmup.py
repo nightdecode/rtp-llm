@@ -2921,6 +2921,7 @@ def _launch_dummy_fp8_mqa_logits(
             from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import (
                 paged_score,
                 paged_score_schedule,
+                topk_bf16,
             )
 
             page_size = 64
@@ -2946,7 +2947,13 @@ def _launch_dummy_fp8_mqa_logits(
                 lengths,
                 page_size * 2,
                 schedule=schedule,
+                return_bf16=True,
             )
+            if logits.dtype == torch.bfloat16:
+                starts = torch.zeros((1,), dtype=torch.int32, device=device)
+                out_idx = torch.empty((1, 512), dtype=torch.int32, device=device)
+                topk_bf16(logits.reshape(1, -1), starts, lengths.reshape(1), out_idx)
+                del starts, out_idx
             del q, qs, weights, cache, block_table, lengths, schedule, logits
             return
 

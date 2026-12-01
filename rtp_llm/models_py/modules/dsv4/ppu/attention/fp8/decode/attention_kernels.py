@@ -40,10 +40,33 @@ def _token_rows(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.reshape(-1, 1, *tensor.shape[2:])
 
 
-def _token_lengths(lengths: Optional[torch.Tensor], q_len: int) -> Optional[torch.Tensor]:
-    """Per-request ``[B]`` lengths -> one entry per query token ``[B * q_len]``."""
+def _token_lengths(
+    lengths: Optional[torch.Tensor],
+    q_len: int,
+    sched_meta: Any = None,
+) -> Optional[torch.Tensor]:
+    """Per-request ``[B]`` lengths -> one entry per query token ``[B * q_len]``.
+
+    Caches the expanded tensor on the per-step/per-capture ``sched_meta`` so
+    all layers sharing the same scheduler reuse a single expansion copy.
+    """
     if lengths is None:
         return None
+    if sched_meta is not None:
+        cache = sched_meta.__dict__.setdefault("_token_lengths_cache", {})
+        key = (
+            torch.cuda.is_current_stream_capturing(),
+            id(lengths),
+            lengths.data_ptr(),
+            tuple(lengths.shape),
+            q_len,
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        expanded = lengths[:, None].expand(-1, q_len).reshape(-1)
+        cache[key] = expanded
+        return expanded
     return lengths[:, None].expand(-1, q_len).reshape(-1)
 
 
@@ -87,7 +110,7 @@ def attn_fp8_swa_paged(
             _token_rows(swa_topk_3d),
             sched_meta,
             block_table=swa_block_table,
-            topk_length=_token_lengths(topk_length, q_len),
+            topk_length=_token_lengths(topk_length, q_len, sched_meta),
         )
         return out.view(bsz, q_len, *out.shape[2:])
     return fp8_op.forward(
@@ -149,10 +172,10 @@ def attn_fp8_dual_paged(
             _token_rows(swa_topk_3d),
             sched_meta,
             block_table=swa_block_table,
-            topk_length=_token_lengths(topk_length, q_len),
+            topk_length=_token_lengths(topk_length, q_len, sched_meta),
             extra_k_cache=cmp_pool_3d,
             extra_topk_idxs=_token_rows(cmp_topk_3d),
-            extra_topk_length=_token_lengths(extra_topk_length, q_len),
+            extra_topk_length=_token_lengths(extra_topk_length, q_len, sched_meta),
         )
         return out.view(bsz, q_len, *out.shape[2:])
     return fp8_op.forward(
