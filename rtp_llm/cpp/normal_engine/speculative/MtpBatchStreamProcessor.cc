@@ -1440,13 +1440,13 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.
-    // When width already matches vocab_size_ and no post-sampler logprobs reader
-    // retains model_output.logits, avoid a 198 MB D2D clone per decode step.
-    if (!stream_groups.needReturnLogProbs() && model_output.logits.size(1) == static_cast<int64_t>(vocab_size_)
-        && model_output.logits.is_contiguous()) {
-        sampler_inputs.logits = model_output.logits;
-    } else {
+    // contiguous() is a zero-copy alias when model_output.logits already has
+    // width vocab_size_, and materializes a contiguous slice when trimmed.
+    // Only clone if a post-sampler logprobs reader retains model_output.logits.
+    if (stream_groups.needReturnLogProbs()) {
         sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();
+    } else {
+        sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).contiguous();
     }
     if (spec_logits_result.has_active_processor) {
         // The runner uploads packed masks on its own (worker) stream; order this
@@ -1456,6 +1456,8 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         }
         SpecLogitsVerifyRunner::applyMaskToLogits(sampler_inputs.logits, spec_logits_result, sampler_inputs.vocab_size);
     }
+    // Nothing reads sampler_inputs.logits after sampling on the MTP verify path.
+    sampler_inputs.skip_logits_probs_restore = true;
 
     // TODO(async): debug formatting is CPU-only. Keep the .cpu() explicit
     // and do not route this through the model-input fast path.

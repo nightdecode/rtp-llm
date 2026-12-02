@@ -337,22 +337,23 @@ TEST_F(MtpBatchStreamProcessorTest, SamplerHistoryGateAndDraftEventAcrossRounds)
     stream->generateConfig()->temperature = 1.0f;
     auto                    groups        = StreamGroups({stream});
     MtpBatchStreamProcessor processor(model_config, {}, {}, makeProcessorCacheConfig(), sp_config, false);
-    GptModelOutputs output;
-    Sampler         sampler({});
-    auto            draft = torch::empty({1, 2}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32));
-    const auto      main  = cuda_graph::graphGetCurrentStream();
+    auto                    base_logits = torch::zeros({3, 32}, torch::TensorOptions().device(torch::kCUDA));
+    base_logits.select(1, 7).fill_(5.0f);
+    base_logits.select(1, 31).fill_(4.0f);
+    Sampler    sampler({});
+    auto       draft = torch::empty({1, 2}, base_logits.options().dtype(torch::kInt32));
+    const auto main  = cuda_graph::graphGetCurrentStream();
 
     std::vector<torch::Tensor> histories;
     for (int round = 0; round < 6; ++round) {
-        output.logits = torch::zeros({3, 32}, torch::TensorOptions().device(torch::kCUDA));
-        output.logits.select(1, 7).fill_(5.0f);
-        output.logits.select(1, 31).fill_(4.0f);
         stream->generateConfig()->no_repeat_ngram_size = round % 2 == 0 ? 0 : 2;
         stream->generateConfig()->repetition_penalty   = round % 2 == 0 ? 1.0f : 2.0f;
         draft.fill_(10 + round);
         auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         ready->record(main);
-        auto result = processor.gatherSpecSamplerInput(groups, output, {}, draft, ready);
+        GptModelOutputs output;
+        output.logits = base_logits.clone();
+        auto result   = processor.gatherSpecSamplerInput(groups, output, {}, draft, ready);
         ASSERT_TRUE(result.ok());
         const auto& tokens = result.value().token_ids;
         ASSERT_EQ(tokens.size(0), 3);

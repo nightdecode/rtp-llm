@@ -102,6 +102,7 @@ TEST_F(SamplerTest, testMixedDynamicBeamTransitionsUseIndependentOutput) {
                          torch::Tensor(),
                          torch::Tensor(),
                          false,
+                         false,
                          cum_log_probs,
                          torch::Tensor(),
                          generators};
@@ -186,6 +187,7 @@ TEST_F(SamplerTest, testGeneralSampling) {
         torch::Tensor(),  // do_sample
         torch::Tensor(),  // finished_mask
         false,            // return_original_all_probs
+        false,            // skip_logits_probs_restore
         cum_log_probs.clone(),
         torch::Tensor(),  // all_probs
         generator,

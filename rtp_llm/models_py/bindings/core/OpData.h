@@ -337,6 +337,11 @@ struct GreedyParams {
 
     std::vector<at::Generator> generator;
     GreedySamplingBuffers*     sampling_buffers = nullptr;
+
+    // Caller declares params.logits private to this sampling round (discarded
+    // afterwards): sampleGreedy may skip restoring softmax probabilities into
+    // logits. Default false keeps the legacy "logits become probs" contract.
+    bool skip_logits_probs_restore = false;
 };
 
 struct GreedyOutput {

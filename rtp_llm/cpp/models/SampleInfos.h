@@ -62,6 +62,7 @@ public:
     torch::Tensor finished_mask;         // shape: [batch_size], dtype via Buffer (BOOL)
 
     bool return_original_all_probs = false;
+    bool skip_logits_probs_restore = false;
 
     mutable torch::Tensor cum_log_probs;  // shape: [batch_size]
     mutable torch::Tensor all_probs;      // shape: [batch_size, vocab_size]
