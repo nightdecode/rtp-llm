@@ -2799,7 +2799,7 @@ TEST_F(MtpBatchStreamProcessorTest, testNormalMtpRestoresExplicitPositionIdsAndM
     EXPECT_EQ((std::vector<int32_t>{25, 25, 25, 12, 12, 12}), toVec<int32_t>(model_input.combo_position_ids));
 
     // Target verify expansion uses steady GPU base (25) and fresh host base (12) without racing steady host seqLength.
-    processor.expandTargetVerifyPositionIds(groups, model_input, &holder);
+    processor.expandTargetVerifyPositionIds(groups, model_input, torch::Tensor(), 0, &holder);
     EXPECT_EQ((std::vector<int32_t>{25, 25, 25, 26, 26, 26, 27, 27, 27, 28, 28, 28,
                                     12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 15}),
               toVec<int32_t>(model_input.combo_position_ids));

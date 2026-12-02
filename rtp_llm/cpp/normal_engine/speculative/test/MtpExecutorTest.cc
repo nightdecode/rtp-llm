@@ -2441,7 +2441,9 @@ TEST_F(MtpExecutorTest, RealPrefillWithDpFakeDecodeReportsOneStepAndNoTpot) {
     components.fake_draft_model->setOutputs({GptModelOutputs{}, GptModelOutputs{}});
     executor.setTargetModel(std::move(components.fake_target_model));
     executor.setDraftModel(std::move(components.fake_draft_model));
-    ASSERT_TRUE(executor.process({prefill, fake_decode}).ok());
+    ScheduleOutput schedule_output;
+    schedule_output.streams = {prefill, fake_decode};
+    ASSERT_TRUE(executor.process(schedule_output).ok());
 
     kmonitor::MetricsCollector snapshot;
     monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
@@ -5195,7 +5197,11 @@ TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdle
         auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
         auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
         auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
-        StreamSpecUpdateInfo spec_update_info{stream_new_tokens, 1, 3, stream_hidden_states, stream_draft_token_probs};
+        StreamSpecUpdateInfo spec_update_info{stream_new_tokens,
+                                              1,
+                                              torch::tensor({3}, torch::kInt32),
+                                              stream_hidden_states,
+                                              stream_draft_token_probs};
 
         GenerateStreamPtr s0 = createDecodeStream(
             components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
@@ -5271,6 +5277,7 @@ TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdle
                                                    make_draft_output(),
                                                    rejection_event,
                                                    draft_event,
+                                                   MtpTargetLogprobs{},
                                                    step_start_time_us);
         ASSERT_TRUE(status.ok()) << status.ToString();
         executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
@@ -5343,6 +5350,7 @@ TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdle
                                                    make_draft_output(),
                                                    rejection_event,
                                                    draft_event,
+                                                   MtpTargetLogprobs{},
                                                    autil::TimeUtility::monotonicTimeUs());
         ASSERT_TRUE(status.ok()) << status.ToString();
         EXPECT_THROW(executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream()), std::exception);
