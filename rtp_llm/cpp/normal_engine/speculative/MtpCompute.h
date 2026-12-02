@@ -100,12 +100,19 @@ struct DSparkRoundState {
     torch::Tensor committed_ends;
     torch::Tensor position_bases;
     torch::Tensor engram_windows;
+    // Filled together with anchors/lengths by the CUDA round-head kernel.
+    // Each round owns its buffer, including when the batch shrinks/reorders.
+    torch::Tensor proposal_tokens;
 };
 
 struct DSparkProposeInputBuffers {
     torch::Tensor combo_tokens;
     torch::Tensor input_lengths;
     torch::Tensor lm_output_indexes;
+    int64_t       query_width        = 0;
+    int64_t       propose_step       = 0;
+    int32_t       mask_token_id      = -1;
+    bool          sample_from_anchor = true;
 };
 
 void prepareDSparkProposeInput(GptModelInputs&            draft_input,

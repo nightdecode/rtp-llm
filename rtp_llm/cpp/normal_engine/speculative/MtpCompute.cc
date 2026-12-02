@@ -9,6 +9,7 @@
 #if USING_CUDA
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #endif
 
 namespace rtp_llm {
@@ -553,19 +554,25 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     RTP_LLM_CHECK_WITH_INFO(propose_step > 0, "dspark draft width must be positive");
     RTP_LLM_CHECK_WITH_INFO(mask_token_id >= 0, "dspark requires a non-negative noise token id, got %d", mask_token_id);
 
-    const int64_t batch_size    = anchors.numel();
-    const int64_t query_width   = static_cast<int64_t>(propose_step) + static_cast<int64_t>(!sample_from_anchor);
-    const int64_t logits_rows   = batch_size * static_cast<int64_t>(propose_step);
-    const auto    cuda_i32      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
-    const bool    width_changed = buffers.combo_tokens.defined()
-                               && (buffers.combo_tokens.dim() != 2 || buffers.combo_tokens.size(1) != query_width);
-    if (!buffers.combo_tokens.defined() || width_changed || buffers.combo_tokens.size(0) < batch_size) {
-        buffers.combo_tokens = torch::full({batch_size, query_width}, mask_token_id, cuda_i32);
+    const int64_t batch_size     = anchors.numel();
+    const int64_t query_width    = static_cast<int64_t>(propose_step) + static_cast<int64_t>(!sample_from_anchor);
+    const int64_t logits_rows    = batch_size * static_cast<int64_t>(propose_step);
+    const auto    cuda_i32       = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const bool    layout_changed = buffers.query_width != query_width
+                                || buffers.propose_step != static_cast<int64_t>(propose_step)
+                                || buffers.sample_from_anchor != sample_from_anchor;
+    if (layout_changed) {
+        buffers.combo_tokens       = torch::Tensor();
+        buffers.input_lengths      = torch::Tensor();
+        buffers.lm_output_indexes  = torch::Tensor();
+        buffers.query_width        = query_width;
+        buffers.propose_step       = static_cast<int64_t>(propose_step);
+        buffers.sample_from_anchor = sample_from_anchor;
     }
-    if (!buffers.input_lengths.defined() || width_changed || buffers.input_lengths.size(0) < batch_size) {
+    if (!buffers.input_lengths.defined() || buffers.input_lengths.size(0) < batch_size) {
         buffers.input_lengths = torch::full({batch_size}, query_width, cuda_i32);
     }
-    if (!buffers.lm_output_indexes.defined() || width_changed || buffers.lm_output_indexes.numel() < logits_rows) {
+    if (!buffers.lm_output_indexes.defined() || buffers.lm_output_indexes.numel() < logits_rows) {
         if (sample_from_anchor) {
             buffers.lm_output_indexes = torch::arange(logits_rows, cuda_i32);
         } else {
@@ -577,10 +584,18 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
         }
     }
 
-    auto combo_tokens = buffers.combo_tokens.narrow(0, 0, batch_size);
-    combo_tokens.select(1, 0).copy_(toCudaInt32(anchors, host_holder));
-
-    draft_input.combo_tokens = combo_tokens.reshape({-1});
+    if (round_state.proposal_tokens.defined()) {
+        draft_input.combo_tokens = round_state.proposal_tokens;
+    } else {
+        if (!buffers.combo_tokens.defined() || buffers.mask_token_id != mask_token_id
+            || buffers.combo_tokens.size(0) < batch_size) {
+            buffers.combo_tokens  = torch::full({batch_size, query_width}, mask_token_id, cuda_i32);
+            buffers.mask_token_id = mask_token_id;
+        }
+        auto combo_tokens = buffers.combo_tokens.narrow(0, 0, batch_size);
+        combo_tokens.select(1, 0).copy_(toCudaInt32(anchors, host_holder));
+        draft_input.combo_tokens = combo_tokens.reshape({-1});
+    }
     draft_input.combo_position_ids =
         expandDSparkPositionIds(toCudaInt32(round_state.position_bases, host_holder), query_width);
     draft_input.engram_token_windows    = torch::Tensor();
@@ -601,6 +616,16 @@ torch::Tensor expandDSparkPositionIds(const torch::Tensor& position_bases, int64
     RTP_LLM_CHECK_WITH_INFO(width > 0, "DSpARK position width must be positive, got %ld", width);
     RTP_LLM_CHECK_WITH_INFO(
         position_bases.dim() == 2, "DSpARK position bases must be [batch, factor], got dim=%ld", position_bases.dim());
+#if USING_CUDA
+    if (position_bases.is_cuda() && position_bases.scalar_type() == torch::kInt32 && position_bases.stride(1) == 1
+        && position_bases.get_device() == at::cuda::current_device()) {
+        auto result = torch::empty({position_bases.numel() * width},
+                                   torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        position_bases.record_stream(cuda_graph::graphGetCurrentStream());
+        invokeMtpPositionExpand(position_bases, result, width, at::cuda::getCurrentCUDAStream().stream());
+        return result;
+    }
+#endif
     auto bases = position_bases.to(torch::kInt32).unsqueeze(1);
     auto steps =
         torch::arange(width, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA)).reshape({1, width, 1});
