@@ -196,6 +196,7 @@ private:
     bool has_mtp_hidden_buffer_{false};
     bool has_speculative_target_commit_hooks_{false};
     bool has_speculative_target_status_reducer_{false};
+    bool supports_device_only_attention_metadata_{false};
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
@@ -694,6 +695,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     if (!py_init_success) {
         throw std::runtime_error("PyWrappedModel constructor: Python model initialization failed.");
     }
+
+    // Opt in once at initialization. Generic attention implementations can still
+    // require an exact host context_total_kv_length (e.g. ragged indexer ops).
+    supports_device_only_attention_metadata_ =
+        py::hasattr(py_model_, "supports_device_only_attention_metadata")
+        && py_model_.attr("supports_device_only_attention_metadata").cast<bool>();
 
     if (enable_cache_store) {
         cache_store_async_writer_ =
