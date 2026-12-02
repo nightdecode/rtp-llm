@@ -466,6 +466,47 @@ class PrefillDefaultsTest(unittest.TestCase):
             manifest.build_provider(*dec_cfg, max_generate_batch_size=64)
             fake_decode_provider.assert_called_once()
 
+    def test_compact_fp8_routes_nopad_slices_before_index_select(self):
+        from typing import Optional, Tuple
+
+        fn = definition(
+            "rtp_llm/models_py/modules/dsv4/ppu/moe/ppu_grouped_fp4.py",
+            "_compact_fp8_routes_nopad",
+            Optional=Optional,
+            Tuple=Tuple,
+        )
+        m, dim, topk, num_experts = 17, 32, 6, 8
+        payload = torch.arange(m * dim, dtype=torch.int8).view(m, dim)
+        scale = torch.arange(m * 4, dtype=torch.float32).view(m, 4)
+        # Heavy invalid (-1) padding mimicking EP rank receiving sparse routes.
+        topk_ids = torch.full((m, topk), -1, dtype=torch.int64)
+        topk_ids[0, 0] = 3
+        topk_ids[1, 2] = 0
+        topk_ids[1, 4] = 7
+        topk_ids[5, 1] = 3
+        topk_ids[12, 5] = 2
+        topk_ids[16, 0] = 0
+        total_valid = int((topk_ids >= 0).sum().item())
+
+        full_p, full_s, full_e, full_out, full_cnt, full_perm = fn(
+            payload, scale, topk_ids, num_experts
+        )
+        slim_p, slim_s, slim_e, slim_out, slim_cnt, slim_perm = fn(
+            payload, scale, topk_ids, num_experts, total_valid=total_valid
+        )
+        self.assertEqual(slim_p.shape, (total_valid, dim))
+        self.assertEqual(slim_p.untyped_storage().nbytes(), total_valid * dim)
+        self.assertEqual(slim_s.shape, (total_valid, 4))
+        self.assertTrue(torch.equal(slim_p, full_p[:total_valid]))
+        self.assertTrue(torch.equal(slim_s, full_s[:total_valid]))
+        self.assertTrue(torch.equal(slim_e, full_e[:total_valid]))
+        self.assertTrue(torch.equal(slim_out, full_out))
+        self.assertTrue(torch.equal(slim_cnt, full_cnt))
+        self.assertTrue(torch.equal(slim_perm, full_perm[:total_valid]))
+
+        with self.assertRaisesRegex(RuntimeError, "exceed the compacted layout"):
+            fn(payload, scale, topk_ids, num_experts, total_valid=m * topk + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

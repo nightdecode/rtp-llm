@@ -134,7 +134,8 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
     if int(os.environ.get("WORLD_RANK", os.environ.get("LOCAL_RANK", "0"))) == 0:
         logging.info(
             "[PPU DSV4] effective config: role=%s model=%s world=%d tp=%d dp=%d ep=%d "
-            "cp=%s cp_kv_sharded=%s spec_depth=%d max_gen_bs=%d prefix_reuse=%s moe_backend=%s",
+            "cp=%s cp_kv_sharded=%s spec_depth=%d max_gen_bs=%d prefix_reuse=%s "
+            "moe_backend=%s prefill_shared_overlap=%s",
             role,
             model_config.model_type,
             parallelism.world_size,
@@ -152,6 +153,9 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
                 else "DSV4_PPU_PREFILL_MOE_BACKEND",
                 "default",
             ),
+            options.get("DSV4_PPU_PREFILL_SHARED_OVERLAP", "1")
+            if role == "PREFILL"
+            else "n/a",
         )
     if role == "DECODE":
         from rtp_llm.models_py.modules.dsv4.ppu.ppu_decode_provider import PpuDecodeProvider

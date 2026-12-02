@@ -74,7 +74,10 @@ class PpuModuleProvider:
         # before routing, so it overlaps the gate + DeepEP dispatch + routed
         # GEMMs instead of serializing behind them (~2 ms per layer per rank).
         # Only PpuEPMoE builds executors through this provider; the TP prefill
-        # path has its own SharedPhases overlap.  Scheduling-only change.
+        # path has its own SharedPhases overlap.  Note: PREFILL_EXECUTION_OPTIONS
+        # always pins DSV4_MOE_SHARED_EXPERT_OVERLAP=0 to disable the legacy
+        # generic CUDA overlap, so PPU EP Prefill overlap is governed explicitly
+        # by DSV4_PPU_PREFILL_SHARED_OVERLAP (default True; set 0 to serialize).
         if self._bool("DSV4_PPU_PREFILL_SHARED_OVERLAP", True):
             pool = getattr(self, "_shared_expert_stream_pool", None)
             if pool is None:

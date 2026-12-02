@@ -15,7 +15,7 @@ import logging
 import math
 import os
 from functools import lru_cache
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_moe_config import PpuMoeConfig as MoeCfg
@@ -526,10 +526,17 @@ def _compact_fp8_routes_nopad(
     scale: torch.Tensor,
     topk_ids: torch.Tensor,
     num_experts: int,
+    total_valid: Optional[int] = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
-    """Group per-token FP8 rows by expert and retain the inverse route map."""
+    """Group per-token FP8 rows by expert and retain the inverse route map.
+
+    When ``total_valid`` is supplied (e.g. from DeepEP host-side expert counts),
+    slice the sorted permutation to ``[:total_valid]`` BEFORE ``index_select``
+    so invalid ``-1`` padding slots never inflate the gathered tensor beyond
+    ``INT32_MAX`` elements or pin multi-gigabyte views across the MoE GEMMs.
+    """
 
     flat_ids = topk_ids.reshape(-1)
     valid = (flat_ids >= 0) & (flat_ids < num_experts)
@@ -538,21 +545,36 @@ def _compact_fp8_routes_nopad(
     expert_counts.scatter_add_(0, safe_ids.long(), valid.to(torch.int32))
     sort_key = torch.where(valid, flat_ids, torch.full_like(flat_ids, num_experts))
     permutation = torch.argsort(sort_key, stable=True)
+    if total_valid is not None:
+        total_valid_int = int(total_valid)
+        if total_valid_int < 0 or total_valid_int > flat_ids.numel():
+            raise RuntimeError("DeepEP receive counts exceed the compacted layout")
+        active_perm = permutation[:total_valid_int].contiguous()
+    else:
+        active_perm = permutation
     source_rows = torch.div(
-        permutation, topk_ids.shape[1], rounding_mode="floor"
+        active_perm, topk_ids.shape[1], rounding_mode="floor"
     ).long()
     compact_payload = payload.index_select(0, source_rows).contiguous()
     compact_scale = scale.index_select(0, source_rows).contiguous()
+    active_valid = valid.index_select(0, active_perm)
+    active_ids = flat_ids.index_select(0, active_perm)
     expert_ids = torch.where(
-        valid.index_select(0, permutation),
-        flat_ids.index_select(0, permutation),
-        torch.zeros_like(flat_ids),
+        active_valid,
+        active_ids,
+        torch.zeros_like(active_ids),
     ).to(torch.int32)
     compact_positions = torch.arange(
-        flat_ids.numel(), dtype=torch.int64, device=topk_ids.device
+        active_perm.numel(), dtype=torch.int64, device=topk_ids.device
     )
-    output_index_flat = torch.empty_like(compact_positions)
-    output_index_flat.scatter_(0, permutation.long(), compact_positions)
+    if total_valid is not None:
+        output_index_flat = torch.full(
+            (flat_ids.numel(),), -1, dtype=torch.int64, device=topk_ids.device
+        )
+        output_index_flat.scatter_(0, active_perm.long(), compact_positions)
+    else:
+        output_index_flat = torch.empty_like(compact_positions)
+        output_index_flat.scatter_(0, active_perm.long(), compact_positions)
     output_index_flat = torch.where(
         valid, output_index_flat, torch.full_like(output_index_flat, -1)
     )
@@ -562,7 +584,7 @@ def _compact_fp8_routes_nopad(
         expert_ids,
         output_index_flat.view_as(topk_ids),
         expert_counts,
-        permutation,
+        active_perm,
     )
 
 

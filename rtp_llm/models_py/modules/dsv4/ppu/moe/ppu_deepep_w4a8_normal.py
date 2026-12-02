@@ -212,6 +212,10 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
                 payload, scale, recv_indices, recv_weights, e, counts_device, total_valid
             )
         else:
+            # Valid rows are the prefix (invalid sort last); slice inside
+            # _compact_fp8_routes_nopad before index_select using the
+            # dispatch's host-side counts (no extra device sync, avoids
+            # gathering invalid -1 slots and pinning multi-GB views).
             (
                 compact_payload,
                 compact_scale,
@@ -219,18 +223,12 @@ class PpuDeepEPW4A8NormalStrategy(torch.nn.Module):
                 output_index,
                 counts,
                 permutation,
-            ) = _compact_fp8_routes_nopad(payload, scale, recv_indices, e)
-            # Valid rows are the prefix (invalid sort last); slice with the
-            # dispatch's host-side counts (no extra device sync).
-            if total_valid > compact_payload.shape[0]:
-                raise RuntimeError("DeepEP receive counts exceed the compacted layout")
+            ) = _compact_fp8_routes_nopad(
+                payload, scale, recv_indices, e, total_valid=total_valid
+            )
             if os.environ.get("DSV4_PPU_PREFILL_EP_DEBUG") == "1":
                 if total_valid != int(counts.sum().item()):
                     raise RuntimeError("DeepEP receive counts disagree with route compaction")
-            compact_payload = compact_payload[:total_valid]
-            compact_scale = compact_scale[:total_valid]
-            expert_ids = expert_ids[:total_valid]
-            permutation = permutation[:total_valid]
             compact_weights = recv_weights.reshape(-1).index_select(0, permutation).float()
 
         gate_up = torch.empty((total_valid, 2 * inter), dtype=torch.bfloat16, device=device)
