@@ -355,7 +355,8 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
     // CompleteTokenIds has already applied this step, so currentBatchSize is the output row count.
     for (int i = 0; i < currentBatchSize(); i++) {
         GenerateOutput generate_output;
-        generate_output.output_ids = torch::empty({1, (int64_t)output_len}, torch::kInt32);
+        generate_output.aux_info.iter_count = committed_iter_count_;
+        generate_output.output_ids          = torch::empty({1, (int64_t)output_len}, torch::kInt32);
 
         // TODO(xinfei.sxf) optimize this copy : only copy last token
         if (output_len > 0) {
@@ -406,7 +407,7 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             }
         }
         if (generate_input_->generate_config->return_all_hidden_states && update_info.all_hidden_states.defined()
-            && iter_count_ == 1) {
+            && committed_iter_count_ == 1) {
             generate_output.all_hidden_states = update_info.all_hidden_states.cpu();
         }
         if (loss_.defined()) {
@@ -432,6 +433,7 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
         generate_output.finished = isSubGenerateDoneWithoutLock(i);
         generate_output.aux_info = prepareAuxInfo(output_len);
         if (generate_input_->generate_config->aux_info) {
+            generate_output.aux_info.iter_count = committed_iter_count_;
             if (calculateSoftmaxProbs() && softmax_probs_.defined()) {
                 generate_output.aux_info.softmax_probs =
                     softmax_probs_[i].narrow(0, last_output_pos_, output_len).clone();

@@ -1829,6 +1829,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     }
 
     SamplerOutput sampler_output;
+    torch::Tensor verify_position_ids;
     auto          run_sampling_and_cap = [&]() -> absl::Status {
         // trick: update draft sampler output after spec decode to avoid kernel launch overhead
         if (isTpRank0()) {
@@ -1981,6 +1982,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     }
 
     if (isTpRank0()) {
+        // Capture full verify-width position IDs before post-verify draft
+        // preparation may compact combo_position_ids when device state is off.
+        verify_position_ids = model_input.combo_position_ids;
         if (is_block_draft_) {
             // Target verify wrote its aux features into the shared MTP hidden
             // buffer inside the (possibly graphed) forward; replay does not
@@ -2095,7 +2099,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                 streams,
                                                 speculative_sampler_output,
                                                 decode_prefix_lengths,
-                                                model_input.combo_position_ids,
+                                                verify_position_ids,
                                                 model_input.kv_cache_block_id,
                                                 model_input.kv_cache_kernel_block_id,
                                                 std::move(draft_prefill_model_output),
@@ -3040,17 +3044,17 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
         // with the previous bookkeeping worker. Its score/probability mode and
         // speculative buffer were initialized before the first async round;
         // repeated writes here would race the worker's specUpdate reads/writes.
-        const bool use_mtp_snapshot = stream->hasMtpCacheSnapshot();
-        const bool is_context       = use_mtp_snapshot ? false : stream->isContextStream();
+        const bool use_mtp_async_state = stream->hasMtpAsyncDecodeState();
+        const bool is_context          = use_mtp_async_state ? false : stream->isContextStream();
 
         // split streams into prefill and decode
         if (is_context) {
             prefill_streams.push_back(stream);
         } else {
-            if (!use_mtp_snapshot) {
+            if (!use_mtp_async_state) {
                 stream->setScoreLen(propose_step_ + 1);
             }
-            if (!use_mtp_snapshot && stream->getSPOutputBuffer() == nullptr && stream->isPerfTest()) {
+            if (!use_mtp_async_state && stream->getSPOutputBuffer() == nullptr && stream->isPerfTest()) {
                 auto sp_output_buffer = makeFakeSPOutputBuffer(
                     data_type_, mtp_input_hidden_size_, draft_vocab_size_, propose_step_, is_block_draft_);
                 stream->setSPOutputBuffer(sp_output_buffer);
@@ -3063,10 +3067,10 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
         // rows. DSpARK proposals are point masses, so greedy DSpARK streams
         // verify by token identity and can keep the sampler's argmax fast path
         // (no softmax / top-k renorm over the vocabulary).
-        if (!use_mtp_snapshot && (!is_block_draft_ || stream->generateConfig()->stochastic())) {
+        if (!use_mtp_async_state && (!is_block_draft_ || stream->generateConfig()->stochastic())) {
             stream->setReturnAllProbs(ReturnAllProbsMode::DEFAULT);
         }
-        if (!use_mtp_snapshot && stream->getSPOutputBuffer() == nullptr) {
+        if (!use_mtp_async_state && stream->getSPOutputBuffer() == nullptr) {
             auto sp_output_buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
             sp_output_buffer->tokens = torch::zeros({1, static_cast<int64_t>(is_block_draft_ ? 1 : 2)}, torch::kInt32);
 
@@ -3074,7 +3078,7 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
         }
 
         // set propose_step
-        if (!use_mtp_snapshot) {
+        if (!use_mtp_async_state) {
             auto sp_output_buffer          = stream->getSPOutputBuffer();
             sp_output_buffer->propose_step = propose_step_;
         }
@@ -3463,7 +3467,9 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         batch_stream_processor_->expandTargetVerifyPositionIds(
             stream_groups,
             model_input,
-            (pre_target_from_device_state || device_position_receiver) ? model_input.prefix_lengths : torch::Tensor());
+            (pre_target_from_device_state || device_position_receiver) ? model_input.prefix_lengths : torch::Tensor(),
+            /*query_len=*/0,
+            &buffer_holder_);
         model_input.sequence_lengths =
             torch::empty({0}, torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
         model_input.last_hidden_states = torch::Tensor();
@@ -3606,10 +3612,12 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
     if (draft_all_probs_full.defined()) {
         draft_probs_all = draft_all_probs_full.clone();
     }
+    auto verify_position_ids_gpu = verify_position_ids.defined() ? to_cuda_i32(verify_position_ids) : torch::Tensor();
     auto next_position_ids_all =
-        is_block_draft_ ? advanceDSparkPositionIds(
-                              verify_position_ids, accept_len_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
-                          torch::Tensor();
+        verify_position_ids_gpu.defined() ?
+            advanceDSparkPositionIds(
+                verify_position_ids_gpu, accept_len_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
+            torch::Tensor();
 
     // Assign per-stream views
     int64_t probs_batch_off = 0;
@@ -3633,6 +3641,7 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
         }
 
         state.previous_seq_len_upper_bound = stream->seqLength();
+        state.next_seq_len_lower_bound     = state.previous_seq_len_upper_bound;
         state.next_seq_len_upper_bound     = state.previous_seq_len_upper_bound;
         stream->setMtpAsyncDeviceState(std::move(state));
 
@@ -3712,46 +3721,67 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     if (draft_all_probs_full.defined()) {
         draft_probs_all = draft_all_probs_full.clone();
     }
+    auto verify_position_ids_gpu =
+        verify_position_ids.defined() ? toCudaInt32WithHostHold(verify_position_ids, buffer_holder_) : torch::Tensor();
     auto next_position_ids_all =
-        is_block_draft_ ?
+        verify_position_ids_gpu.defined() ?
             advanceDSparkPositionIds(
-                verify_position_ids, accept_len_gpu_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
+                verify_position_ids_gpu, accept_len_gpu_all, batch_size, static_cast<int64_t>(propose_step_ + 1)) :
             torch::Tensor();
 
     torch::Tensor next_kv_cache_block_id;
     torch::Tensor next_kv_cache_kernel_block_id;
-    if (is_linear_attention_model_ && useDeviceInput() && decode_prefix_gpu.defined() && kv_cache_block_id.defined()
-        && kv_cache_block_id.is_cuda() && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda()) {
+    const bool    single_seq_streams = std::all_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+        return stream->maxBatchSize() == 1 && !stream->hasNumBeams();
+    });
+    if (single_seq_streams && useDeviceInput() && decode_prefix_gpu.defined() && kv_cache_block_id.defined()
+        && kv_cache_block_id.is_cuda() && kv_cache_block_id.scalar_type() == torch::kInt32
+        && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda()
+        && kv_cache_kernel_block_id.scalar_type() == torch::kInt32) {
         RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.dim() == 3 && kv_cache_block_id.size(1) == batch_size,
                                 "MTP physical cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);
         RTP_LLM_CHECK_WITH_INFO(kv_cache_kernel_block_id.dim() == 3 && kv_cache_kernel_block_id.size(1) == batch_size,
                                 "MTP kernel cache snapshot source must be [group,batch,blocks], batch=%ld",
                                 batch_size);
-        std::vector<CacheGroupType> group_types;
-        const auto&                 cache_config = cache_manager_->cacheConfig();
-        group_types.reserve(cache_config.topology().groups().size());
-        for (const auto& group : cache_config.topology().groups()) {
-            group_types.push_back(group.policy.group_type);
-        }
-        const auto block_size  = static_cast<int>(cache_config.seq_size_per_block);
-        const auto table_width = std::min(kv_cache_block_id.size(2), kv_cache_kernel_block_id.size(2));
-        if (hasLinearCacheSnapshotCapacity(all_streams, table_width, static_cast<int>(propose_step_ + 1), block_size)) {
-            auto accept_i32        = accept_len_gpu_all.to(torch::kInt32);
-            next_kv_cache_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
-                kv_cache_block_id, decode_prefix_gpu, accept_i32, group_types, block_size);
-            next_kv_cache_kernel_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
-                kv_cache_kernel_block_id, decode_prefix_gpu, accept_i32, group_types, block_size);
+        RTP_LLM_CHECK_WITH_INFO(kv_cache_block_id.size(0) == kv_cache_kernel_block_id.size(0),
+                                "MTP cache snapshot group count mismatch: physical=%ld kernel=%ld",
+                                kv_cache_block_id.size(0),
+                                kv_cache_kernel_block_id.size(0));
+        if (is_linear_attention_model_) {
+            std::vector<CacheGroupType> group_types;
+            const auto&                 cache_config = cache_manager_->cacheConfig();
+            group_types.reserve(cache_config.topology().groups().size());
+            for (const auto& group : cache_config.topology().groups()) {
+                group_types.push_back(group.policy.group_type);
+            }
+            const auto block_size  = static_cast<int>(cache_config.seq_size_per_block);
+            const auto table_width = std::min(kv_cache_block_id.size(2), kv_cache_kernel_block_id.size(2));
+            if (hasLinearCacheSnapshotCapacity(
+                    all_streams, table_width, static_cast<int>(propose_step_ + 1), block_size)) {
+                auto accept_i32        = accept_len_gpu_all.to(torch::kInt32);
+                next_kv_cache_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
+                    kv_cache_block_id, decode_prefix_gpu, accept_i32, group_types, block_size);
+                next_kv_cache_kernel_block_id = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
+                    kv_cache_kernel_block_id, decode_prefix_gpu, accept_i32, group_types, block_size);
+            } else {
+                // This should coincide with an allocator boundary. Publishing no
+                // snapshot makes the next scheduler iteration join bookkeeping and
+                // rebuild both tables from authoritative host state instead of
+                // risking an out-of-range CUDA gather.
+                RTP_LLM_LOG_DEBUG("MTP cache snapshot capacity exhausted: physical_width=%ld kernel_width=%ld "
+                                  "batch=%ld; next round will synchronize and regather",
+                                  kv_cache_block_id.size(2),
+                                  kv_cache_kernel_block_id.size(2),
+                                  batch_size);
+            }
         } else {
-            // This should coincide with an allocator boundary. Publishing no
-            // snapshot makes the next scheduler iteration join bookkeeping and
-            // rebuild both tables from authoritative host state instead of
-            // risking an out-of-range CUDA gather.
-            RTP_LLM_LOG_DEBUG("MTP cache snapshot capacity exhausted: physical_width=%ld kernel_width=%ld "
-                              "batch=%ld; next round will synchronize and regather",
-                              kv_cache_block_id.size(2),
-                              kv_cache_kernel_block_id.size(2),
-                              batch_size);
+            // Non-linear models (FULL / SWA) never mutate block tables inside
+            // specUpdate(): the current round's immutable GPU tables remain
+            // valid for the next round until handleRunning() grows a stream at
+            // a block boundary and invalidates that stream's snapshot.
+            next_kv_cache_block_id        = kv_cache_block_id;
+            next_kv_cache_kernel_block_id = kv_cache_kernel_block_id;
         }
     } else if (!is_linear_attention_model_ && useDeviceInput() && useStreamAsync() && useDropBroadSync()
                && kv_cache_block_id.defined() && kv_cache_block_id.is_cuda()
@@ -3805,11 +3835,31 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             next_kv_cache_block_id.defined() ? next_kv_cache_block_id.narrow(1, idx, 1) : torch::Tensor();
         state.next_kv_cache_kernel_block_id_gpu =
             next_kv_cache_kernel_block_id.defined() ? next_kv_cache_kernel_block_id.narrow(1, idx, 1) : torch::Tensor();
+        if (!is_linear_attention_model_ && state.next_kv_cache_block_id_gpu.defined() && cache_manager_ != nullptr
+            && stream->curBlocksNum() > 0) {
+            int64_t     max_phys_width = 0;
+            int64_t     max_kern_width = 0;
+            const auto& resource       = stream->streamCacheResource().kvCache().cacheResource(0);
+            for (const auto& tag : cache_manager_->cacheConfig().groupTags()) {
+                const auto& ids = resource.blockIds(tag);
+                max_phys_width  = std::max<int64_t>(max_phys_width, static_cast<int64_t>(ids.blocksNum()));
+                max_kern_width  = std::max<int64_t>(
+                    max_kern_width, static_cast<int64_t>(ids.blocksNum() * ids.kernelBlocksPerKvBlock()));
+            }
+            state.next_kv_cache_physical_blocks = max_phys_width;
+            state.next_kv_cache_kernel_blocks   = max_kern_width;
+        }
         state.last_hidden_states_gpu = last_hidden_all.defined() ? last_hidden_all.narrow(0, idx, 1) : torch::Tensor();
         const auto& topk             = draft_prefill_output.model_output.mtp_indexer_topk;
         state.mtp_indexer_topk_gpu   = topk.defined() ? topk.narrow(0, idx, 1) : torch::Tensor();
 
-        const auto next_batch_size = stream->nextBatchSize();
+        const bool is_single_seq = stream->maxBatchSize() == 1 && !stream->hasNumBeams();
+        state.async_decode_state_ready =
+            is_single_seq && next_kv_cache_block_id.defined() && next_kv_cache_kernel_block_id.defined();
+        state.allow_async_cache_reservation = !is_linear_attention_model_ && is_single_seq && useDeviceInput();
+        state.max_mtp_advance               = static_cast<int>(propose_step_ + 1);
+
+        const auto next_batch_size = is_single_seq ? 1 : stream->nextBatchSize();
         if (draft_probs_all.defined() && next_batch_size > 0) {
             state.draft_all_probs_gpu = draft_probs_all.narrow(0, probs_batch_off, next_batch_size);
         }
@@ -3821,6 +3871,12 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             selectMtpPreviousSeqLenUpperBound(pending, previous_state.next_seq_len_upper_bound, host_seq_len);
         RTP_LLM_CHECK_WITH_INFO(state.previous_seq_len_upper_bound > 0,
                                 "pending MTP bookkeeping requires a published sequence-length upper bound");
+        const int prev_lower = pending && previous_state.next_seq_len_lower_bound > 0 ?
+                                   previous_state.next_seq_len_lower_bound :
+                                   host_seq_len;
+        if (prev_lower > 0) {
+            state.next_seq_len_lower_bound = prev_lower + 1;
+        }
         state.next_seq_len_upper_bound = state.previous_seq_len_upper_bound + static_cast<int>(propose_step_ + 1);
         stream->setMtpAsyncDeviceState(std::move(state));
 
@@ -3828,18 +3884,16 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         ++idx;
     }
 
-    // --- Launch async worker (unchanged) ---
-    auto* processor          = batch_stream_processor_.get();
-    auto  spec_decode_copy   = spec_decode_output;
-    auto  draft_prefill_copy = std::move(draft_prefill_output);
-    auto  stream_groups_copy = stream_groups;
-
-    auto streams_for_inc = stream_groups_copy.allStreams();
-    for (auto& s : streams_for_inc) {
-        s->incPendingAsyncBookkeeping();
-    }
+    // --- Launch async worker ---
+    auto*       processor          = batch_stream_processor_.get();
+    auto        spec_decode_copy   = spec_decode_output;
+    auto        draft_prefill_copy = std::move(draft_prefill_output);
+    auto        stream_groups_copy = stream_groups;
+    const auto& round_event        = draft_event ? draft_event : rejection_event;
+    auto        hold = std::make_shared<AsyncBookkeepingHold>(stream_groups_copy.allStreams(), round_event);
 
     spec_bookkeeping_runner_.launch([processor,
+                                     hold,
                                      reporter = metrics_reporter_,
                                      step_start_time_us,
                                      propose_step       = propose_step_,
@@ -3852,31 +3906,36 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         c10::InferenceMode inference_guard(true);
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(spec_bookkeeping_worker)");
 
-        auto worker_streams = stream_groups_copy.allStreams();
-
-        auto dec_guard = std::shared_ptr<void>(nullptr, [worker_streams](void*) {
-            for (auto& s : worker_streams) {
-                s->decPendingAsyncBookkeepingAndMaybeRelease();
+        std::exception_ptr worker_err;
+        absl::Status       status           = absl::OkStatus();
+        int64_t            dispatch_done_us = 0;
+        try {
+            if (rejection_event) {
+                rejection_event->block(cuda_graph::graphGetCurrentStream());
             }
-        });
+            if (draft_event) {
+                draft_event->block(cuda_graph::graphGetCurrentStream());
+            }
 
-        if (rejection_event) {
-            rejection_event->block(cuda_graph::graphGetCurrentStream());
+            status = processor->dispatchDecode(
+                stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs));
+            if (!status.ok()) {
+                RTP_LLM_LOG_ERROR("[stream-async] dispatchDecode (worker) failed: %s", status.ToString().c_str());
+            }
+            dispatch_done_us = autil::TimeUtility::monotonicTimeUs();
+        } catch (...) {
+            worker_err = std::current_exception();
         }
-        if (draft_event) {
-            draft_event->block(cuda_graph::graphGetCurrentStream());
+        hold->finish(&worker_err);
+        if (worker_err) {
+            std::rethrow_exception(worker_err);
         }
-
-        auto status = processor->dispatchDecode(
-            stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs));
         if (!status.ok()) {
-            RTP_LLM_LOG_ERROR("[stream-async] dispatchDecode (worker) failed: %s", status.ToString().c_str());
             return;
         }
         if (reporter) {
             RtpLLMSpeculativeEngineMetricsCollector sp;
-            sp.step_latency_us = autil::TimeUtility::monotonicTimeUs() - step_start_time_us;
-            dec_guard.reset();
+            sp.step_latency_us = dispatch_done_us - step_start_time_us;
             // dispatchDecode has already synchronized this round's host accept lengths.
             sp.total_accepted_token_num = spec_decode_copy.accept_len_cpu.sum().item<int64_t>();
             sp.total_stream_num         = stream_groups_copy.size();

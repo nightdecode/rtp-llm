@@ -105,7 +105,8 @@ public:
     void expandTargetVerifyPositionIds(const StreamGroups&  stream_groups,
                                        GptModelInputs&      model_input,
                                        const torch::Tensor& authoritative_prefix_lengths = torch::Tensor(),
-                                       size_t               query_len                    = 0) const;
+                                       size_t               query_len                    = 0,
+                                       TensorHolder*        host_holder                  = nullptr) const;
 
     void updateDecodeDraftModelInput(GptModelInputs&        model_input,
                                      const GptModelOutputs& model_output,

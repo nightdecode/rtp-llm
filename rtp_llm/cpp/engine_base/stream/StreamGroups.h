@@ -38,19 +38,22 @@ public:
         RTP_LLM_CHECK_WITH_INFO(normal_device_states_.empty() || normal_device_states_.size() == streams.size(),
                                 "Normal decode snapshots must cover the complete batch");
         for (auto& stream : streams) {
-            // A cache snapshot is published only for an established decode
-            // stream. Avoid reading is_context_stream_ while the prior worker
-            // redundantly commits the same decode state.
-            const auto mtp_state        = stream->getMtpAsyncDeviceState();
-            const bool use_mtp_snapshot = GenerateStream::hasMtpCacheSnapshot(mtp_state);
+            // An async decode state is published only for an established decode
+            // stream. Avoid reading worker-owned host state while the prior
+            // worker commits the previous round. Block-table width still uses
+            // hasMtpCacheSnapshot() because handleRunning() may clear the old
+            // GPU block-table snapshot after growing host blocks at a boundary.
+            const auto mtp_state           = stream->getMtpAsyncDeviceState();
+            const bool use_mtp_async_state = GenerateStream::hasMtpAsyncDecodeState(mtp_state);
+            const bool use_mtp_snapshot    = GenerateStream::hasMtpCacheSnapshot(mtp_state);
             const auto normal_state        = normal_device_states_.find(stream.get());
             const bool use_normal_snapshot = normal_state != normal_device_states_.end();
-            const bool use_snapshot        = use_mtp_snapshot || use_normal_snapshot;
+            const bool use_snapshot        = use_mtp_async_state || use_normal_snapshot;
             const bool is_context          = use_snapshot ? false : stream->isContextStream();
             // A snapshot stream is admitted only with one fixed sequence.
             // currentBatchSize()/nextBatchSize() derive their answer from the
             // mutable output-token history, which belongs to the bookkeeping
-            // worker while a device snapshot is active. Do not read that
+            // worker while an async decode state is active. Do not read that
             // history merely to rediscover the invariant batch size.
             if (use_snapshot) {
                 RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
@@ -108,10 +111,10 @@ public:
             total_sampler_batch_size_in_ +=
                 !use_snapshot && stream->needTilingForSampling() ? next_batch_size : cur_batch_size;
             total_sampler_batch_size_out_ += next_batch_size;
-            max_blocks_num_ =
-                std::max(max_blocks_num_,
-                         use_mtp_snapshot ? static_cast<size_t>(mtp_state.next_kv_cache_block_id_gpu.size(2)) :
-                                            stream->curBlocksNum());
+            max_blocks_num_ = std::max(
+                max_blocks_num_,
+                use_mtp_snapshot ? static_cast<size_t>(GenerateStream::mtpCacheSnapshotPhysicalWidth(mtp_state)) :
+                                   stream->curBlocksNum());
             // cache_keys are context/CacheStore metadata and are not consumed
             // by a decode-only model input.  Avoid traversing them while the
             // worker updates the corresponding token history.
