@@ -182,3 +182,22 @@ sh_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+# useStreamAsync and useDropBroadSync cache the process environment, so run the
+# target-verify-before-bookkeeping and async decode cadence cases in their own process.
+sh_test(
+    name = "mtp_executor_async_drop_broad_sync_test",
+    srcs = ["//:cc_test_wrapper.sh"],
+    args = [
+        "$(location :mtp_executor_test_bin)",
+        "--gtest_filter=MtpExecutorTest.testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker:MtpExecutorTest.testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdleAndFailure",
+    ],
+    data = [":mtp_executor_test_bin"],
+    env = {
+        "RTP_LLM_STREAM_ASYNC": "1",
+        "RTP_LLM_DROP_BROAD_SYNC": "1",
+        "TEST_USING_DEVICE": "CUDA",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

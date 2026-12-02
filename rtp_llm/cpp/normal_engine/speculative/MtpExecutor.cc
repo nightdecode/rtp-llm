@@ -1735,41 +1735,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         spec_logits_async_launched = true;
     };
 
-    // Both proposal implementations have now produced the same target-verify
-    // rows. Launch once here so spec-logits D2H/CPU work overlaps target verify.
-    auto launch_spec_logits_phase = [&]() {
-        if (spec_logits_processor_present && propose_step_ > 1 && draft_token_ids_t.defined()) {
-            RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(launch_spec_logits_verify_async)");
-            const int64_t expected_verify_tokens =
-                static_cast<int64_t>(batch_size) * static_cast<int64_t>(propose_step_ + 1);
-            const int64_t actual_verify_tokens = draft_token_ids_t.numel();
-            RTP_LLM_CHECK_WITH_INFO(actual_verify_tokens == expected_verify_tokens,
-                                    "spec logits verify tokens mismatch: got %ld, expected %ld",
-                                    actual_verify_tokens,
-                                    expected_verify_tokens);
-            auto draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
-            draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
-            launch_spec_logits_verify_async(draft_token_ids_t, std::move(draft_tokens_ready_event));
-        }
-    };
-    if (speculativeTargetTransactionsEnabled()) {
-        absl::Status local_spec_logits_launch_status;
-        try {
-            launch_spec_logits_phase();
-        } catch (const std::exception& e) {
-            local_spec_logits_launch_status = absl::InternalError(std::string("spec-logits launch threw: ") + e.what());
-        } catch (...) {
-            local_spec_logits_launch_status = absl::InternalError("spec-logits launch threw an unknown exception");
-        }
-        auto global_spec_logits_launch_status =
-            rendezvousSpeculativeTargetPhaseStatus(local_spec_logits_launch_status, "spec-logits launch");
-        if (!global_spec_logits_launch_status.ok()) {
-            return global_spec_logits_launch_status;
-        }
-    } else {
-        // Preserve legacy exception/check behavior when the target has no
-        // transactional side state requiring a TP rendezvous.
-        launch_spec_logits_phase();
+    std::shared_ptr<torch::Event> draft_tokens_ready_event;
+    if (spec_logits_processor_present && propose_step_ > 1 && draft_token_ids_t.defined()) {
+        draft_tokens_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        draft_tokens_ready_event->record(cuda_graph::graphGetCurrentStream());
     }
 
     // Launch draft-prefill prepare BEFORE target verify forward so it overlaps
@@ -1839,6 +1808,43 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             mtp::maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
         }
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+    }
+
+    // Submit target verify before waiting for previous bookkeeping in the launch
+    // helper. The earlier token-ready event lets spec-logits D2H/CPU work still
+    // overlap target GPU work that remains in flight.
+    auto launch_spec_logits_phase = [&]() {
+        if (spec_logits_processor_present && propose_step_ > 1 && draft_token_ids_t.defined()) {
+            RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(launch_spec_logits_verify_async)");
+            const int64_t expected_verify_tokens =
+                static_cast<int64_t>(batch_size) * static_cast<int64_t>(propose_step_ + 1);
+            const int64_t actual_verify_tokens = draft_token_ids_t.numel();
+            RTP_LLM_CHECK_WITH_INFO(actual_verify_tokens == expected_verify_tokens,
+                                    "spec logits verify tokens mismatch: got %ld, expected %ld",
+                                    actual_verify_tokens,
+                                    expected_verify_tokens);
+            launch_spec_logits_verify_async(draft_token_ids_t, draft_tokens_ready_event);
+        }
+    };
+    if (speculativeTargetTransactionsEnabled()) {
+        absl::Status local_spec_logits_launch_status;
+        try {
+            launch_spec_logits_phase();
+        } catch (const std::exception& e) {
+            local_spec_logits_launch_status = absl::InternalError(std::string("spec-logits launch threw: ") + e.what());
+        } catch (...) {
+            local_spec_logits_launch_status = absl::InternalError("spec-logits launch threw an unknown exception");
+        }
+        auto global_spec_logits_launch_status =
+            rendezvousSpeculativeTargetPhaseStatus(local_spec_logits_launch_status, "spec-logits launch");
+        if (!global_spec_logits_launch_status.ok()) {
+            target_commit_guard.dismiss();
+            return global_spec_logits_launch_status;
+        }
+    } else {
+        // Preserve legacy exception/check behavior when the target has no
+        // transactional side state requiring a TP rendezvous.
+        launch_spec_logits_phase();
     }
 
     SamplerOutput sampler_output;

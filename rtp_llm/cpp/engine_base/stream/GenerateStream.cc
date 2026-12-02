@@ -2118,7 +2118,13 @@ void GenerateStream::reportMetric() {
 void GenerateStream::reportStreamMetrics() {
     RTP_LLM_PROFILE_FUNCTION();
     if (metrics_reporter_) {
-        const auto error_info = statusInfo();
+        ErrorInfo error_info;
+        size_t    committed_iter_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(*mutex_);
+            error_info           = statusInfoWithoutLock();
+            committed_iter_count = committed_iter_count_;
+        }
         const auto error_code = error_info.code();
         const bool cancelled  = error_code == ErrorCode::CANCELLED;
         const bool timeout    = error_code == ErrorCode::GENERATE_TIMEOUT;
@@ -2138,7 +2144,7 @@ void GenerateStream::reportStreamMetrics() {
             collector.effective_context_length =
                 std::max<int64_t>(0, collector.input_token_length - initial_reuse_length);
             collector.output_token_length    = outputTokenLen();
-            collector.iterate_count          = iter_count_.load(std::memory_order_relaxed);
+            collector.iterate_count          = committed_iter_count;
             collector.query_batch_size       = maxBatchSize();
             collector.total_latency_us       = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
             collector.first_token_latency_us = complete_token_ids_->firstTokenLatencyUs();

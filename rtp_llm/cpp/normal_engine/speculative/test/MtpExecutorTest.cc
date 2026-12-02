@@ -3436,6 +3436,56 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
     stream->sampling_state_.logits_processors.push_back(processor);
     const auto main_thread_id = std::this_thread::get_id();
 
+    bool       target_forward_observed = false;
+    const bool check_bookkeeping_order =
+        components.executor->useStreamAsync() && components.executor->useDropBroadSync();
+    struct BookkeepingGate {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    release   = false;
+        bool                    launched  = false;
+        bool                    finished  = false;
+        bool                    timed_out = false;
+    };
+    auto gate = std::make_shared<BookkeepingGate>();
+
+    if (check_bookkeeping_order) {
+        components.fake_draft_model->forward_hook = [executor = components.executor.get(), gate](GptModelInputs&) {
+            {
+                std::lock_guard<std::mutex> lk(gate->mu);
+                gate->launched = true;
+            }
+            executor->spec_bookkeeping_runner_.launch([gate]() {
+                std::unique_lock<std::mutex> lk(gate->mu);
+                if (!gate->cv.wait_for(lk, std::chrono::seconds(5), [&gate] { return gate->release; })) {
+                    gate->timed_out = true;
+                }
+                gate->finished = true;
+            });
+        };
+    }
+
+    components.fake_target_model->forward_hook =
+        [executor = components.executor.get(), processor, check_bookkeeping_order, &target_forward_observed, gate](
+            GptModelInputs&) {
+            target_forward_observed = true;
+            {
+                auto&                       runner = executor->spec_logits_verify_async_runner_;
+                std::lock_guard<std::mutex> lock(runner.mutex_);
+                // Target verify forward must enqueue before launching spec-logits verify async.
+                EXPECT_TRUE(runner.task_done_);
+                EXPECT_EQ(std::thread::id(), processor->invocationThreadId());
+            }
+            if (check_bookkeeping_order) {
+                std::lock_guard<std::mutex> lk(gate->mu);
+                // Under STREAM_ASYNC + DROP_BROAD_SYNC, target verify forward must also
+                // enqueue before wait_prev_bookkeeping_pre_spec_logits joins bookkeeping.
+                EXPECT_FALSE(gate->finished);
+                gate->release = true;
+                gate->cv.notify_all();
+            }
+        };
+
     GptModelInputs target_input;
     target_input.combo_tokens      = torch::tensor({2, 2, 1, 3}, torch::kInt32);
     target_input.input_lengths     = torch::tensor({gamma + 1}, torch::kInt32);
@@ -3510,7 +3560,22 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
                     std::move(components.fake_draft_prefill_model));
 
     auto status = components.executor->process(ScheduleOutput{{stream}});
+    if (check_bookkeeping_order) {
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->release = true;
+            gate->cv.notify_all();
+        }
+        components.executor->spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+    }
     ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_TRUE(target_forward_observed);
+    if (check_bookkeeping_order) {
+        std::lock_guard<std::mutex> lk(gate->mu);
+        EXPECT_TRUE(gate->launched);
+        EXPECT_TRUE(gate->finished);
+        EXPECT_FALSE(gate->timed_out);
+    }
     EXPECT_NE(std::thread::id(), processor->invocationThreadId());
     EXPECT_NE(main_thread_id, processor->invocationThreadId());
     EXPECT_EQ((std::vector<int32_t>{2, 1, 3}), processor->observedDraftTokens());

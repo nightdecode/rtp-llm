@@ -46,6 +46,24 @@ void expectQps(kmonitor::MutableMetric* metric, const kmonitor::MetricsTags& tag
     EXPECT_DOUBLE_EQ(std::stod(record.Values().front()->Value()), expected);
 }
 
+void expectGaugeAvg(kmonitor::MutableMetric*     metric,
+                    const kmonitor::MetricsTags& tags,
+                    double                       expected_avg,
+                    int                          expected_count) {
+    ASSERT_NE(metric, nullptr);
+    auto* series = metric->DeclareMetric(&tags);
+    ASSERT_NE(series, nullptr);
+    kmonitor::MetricsRecord record(nullptr, nullptr, 0);
+    series->Snapshot(&record, 1000);
+    EXPECT_TRUE(metric->UndeclareMetric(series));
+    ASSERT_EQ(record.Values().size(), 1u);
+    const std::string& raw   = record.Values().front()->Value();
+    const double       avg   = std::stod(raw.substr(0, raw.find('_')));
+    const int          count = std::stoi(raw.substr(raw.rfind('_') + 1));
+    EXPECT_DOUBLE_EQ(avg, expected_avg);
+    EXPECT_EQ(count, expected_count);
+}
+
 }  // namespace
 
 // KVCacheManager::abortPendingLoad is intentionally non-virtual. This target-local
@@ -1066,6 +1084,110 @@ TEST_F(GenerateStreamStateTest, testCommittedIterCountIsIsolatedFromOverlappedNe
         ASSERT_EQ(parent->iterCount(), 2u);
         parent->step();
         EXPECT_EQ(parent->iterCount(), 3u);
+    }
+}
+
+// Terminal stream metric rtp_llm_iterate_count must report committed_iter_count_
+// rather than iter_count_, matching aux_info.iter_count even when an overlapped
+// main-thread step() already fired before the final round committed.
+TEST_F(GenerateStreamStateTest, testStreamMetricsIterateCountUsesCommittedIterCount) {
+    auto config = test::makeSimpleMhaCacheConfig(
+        /*layer_num=*/1, /*block_num=*/8, /*tokens_per_block=*/4, DataType::TYPE_INT8);
+    auto kv_cache_manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false, /*metrics_reporter=*/nullptr);
+    ASSERT_TRUE(kv_cache_manager->init());
+
+    ResourceContext resource_context;
+    resource_context.cache_manager = kv_cache_manager;
+    resource_context.reuse_cache   = false;
+    resource_context.role_type     = RoleType::PDFUSION;
+
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    model_config.max_seq_len                  = 64;
+    model_config.vocab_size                   = 128;
+    model_config.special_tokens.eos_token_id  = 7;
+    model_config.attn_config.tokens_per_block = 4;
+
+    // 1. Normal stream finishes on Round 1 after an overlapped Round 2 step().
+    {
+        kmonitor::MetricsTags tags;
+        auto                  reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
+
+        auto input                             = std::make_shared<GenerateInput>();
+        input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        input->generate_config                 = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens = 4;
+        input->generate_config->is_streaming   = true;
+        input->generate_config->aux_info       = true;
+
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, reporter);
+        stream->setPerfTest(false);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        stream->step();  // Round 1 dispatched
+        stream->step();  // Round 2 overlapped before Round 1 commits EOS
+        ASSERT_EQ(stream->iterCount(), 2u);
+
+        stream->update(StreamUpdateInfo{.new_tokens = torch::tensor({{7}}, torch::kInt32), .num_new_tokens = 1});
+        auto out = stream->nextOutput(100);
+        ASSERT_TRUE(out.ok()) << out.status().ToString();
+        ASSERT_EQ(out.value().generate_outputs.size(), 1u);
+        EXPECT_TRUE(out.value().generate_outputs[0].finished);
+        EXPECT_EQ(out.value().generate_outputs[0].aux_info.iter_count, 1);
+
+        EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
+        EXPECT_EQ(stream->iterCount(), 2u);
+        stream->releaseResource();
+
+        expectGaugeAvg(reporter->getMetricsGroup<RtpLLMStreamMetrics>()->iterate_count_metric, tags, 1.0, 1);
+    }
+
+    // 2. Speculative stream finishes on Round 2 after an overlapped Round 3 step().
+    {
+        kmonitor::MetricsTags tags;
+        auto                  reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
+
+        auto input                             = std::make_shared<GenerateInput>();
+        input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        input->generate_config                 = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens = 4;
+        input->generate_config->is_streaming   = true;
+        input->generate_config->aux_info       = true;
+
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, reporter);
+        stream->setPerfTest(false);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
+
+        auto sp_buf    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_buf->tokens = torch::zeros({1, 2}, torch::kInt32);
+        stream->setSPOutputBuffer(sp_buf);
+
+        stream->step();  // Round 1 dispatched
+        stream->step();  // Round 2 overlapped
+        stream->specUpdate(StreamSpecUpdateInfo{
+            torch::tensor({{44}}, torch::kInt32), 1, /*draft_token=*/3, torch::Tensor(), torch::Tensor()});
+        auto out1 = stream->nextOutput(100);
+        ASSERT_TRUE(out1.ok()) << out1.status().ToString();
+        EXPECT_EQ(out1.value().generate_outputs[0].aux_info.iter_count, 1);
+
+        stream->step();  // Round 3 overlapped before Round 2 commits EOS
+        ASSERT_EQ(stream->iterCount(), 3u);
+        stream->specUpdate(StreamSpecUpdateInfo{
+            torch::tensor({{7}}, torch::kInt32), 1, /*draft_token=*/4, torch::Tensor(), torch::Tensor()});
+        auto out2 = stream->nextOutput(100);
+        ASSERT_TRUE(out2.ok()) << out2.status().ToString();
+        EXPECT_TRUE(out2.value().generate_outputs[0].finished);
+        EXPECT_EQ(out2.value().generate_outputs[0].aux_info.iter_count, 2);
+
+        EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
+        EXPECT_EQ(stream->iterCount(), 3u);
+        stream->releaseResource();
+
+        expectGaugeAvg(reporter->getMetricsGroup<RtpLLMStreamMetrics>()->iterate_count_metric, tags, 2.0, 1);
     }
 }
 
