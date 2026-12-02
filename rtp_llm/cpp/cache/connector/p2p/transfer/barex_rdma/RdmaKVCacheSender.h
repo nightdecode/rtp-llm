@@ -22,9 +22,10 @@ public:
 
 public:
     /// @brief 初始化 TCP client 及 RDMA server
-    bool init(int tcp_io_thread_count,
-              int rdma_io_thread_count,
-              int rdma_worker_thread_count);
+    bool init(int      tcp_io_thread_count,
+              int      rdma_io_thread_count,
+              int      rdma_worker_thread_count,
+              uint32_t rdma_listen_port = 0);
 
     /// @brief 将 block 内存注册为 RDMA MR，并向 RDMA server 注册
     bool regMem(const BlockInfo& block_info, uint64_t aligned_size = 0) override;

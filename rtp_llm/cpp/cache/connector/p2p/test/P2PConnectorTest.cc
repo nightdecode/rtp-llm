@@ -1410,4 +1410,17 @@ TEST_F(P2PConnectorTest, LayerClockOffsetRejectsOverflowAndMissingBusinessDeadli
         connector_->writeByLayerTag(0, "group0", resource, 9702, nullptr, 1000, std::numeric_limits<int64_t>::min()));
 }
 
+TEST(P2PConnectorConfigTest, WorkerConfigPropagatesDeterministicRdmaListenPort) {
+    CacheStoreConfig  cache_store_config;
+    ParallelismConfig parallelism_config;
+    PDSepConfig       pd_sep_config;
+    pd_sep_config.cache_store_listen_port      = 20002;
+    pd_sep_config.cache_store_rdma_listen_port = 20004;
+
+    const auto worker_config = P2PConnectorWorkerConfig::create(
+        cache_store_config, pd_sep_config, parallelism_config, /*layer_all_num=*/2, /*llm_kv_block_size_bytes=*/0);
+    EXPECT_EQ(worker_config.transfer_backend_config.cache_store_listen_port, 20003);
+    EXPECT_EQ(worker_config.transfer_backend_config.cache_store_rdma_listen_port, 20004);
+}
+
 }  // namespace rtp_llm

@@ -20,9 +20,14 @@ TransferBackendPair createBarexRdmaBackend(const TransferBackendConfig&       co
     TransferBackendPair result;
     if (role == TransferBackendRole::kSender) {
         auto sender = std::make_shared<barex_rdma::RdmaKVCacheSender>(memory_manager, metrics_reporter);
+        const uint32_t rdma_listen_port =
+            (config.cache_store_rdma_listen_port > 0 && config.cache_store_rdma_listen_port <= 65535)
+                ? static_cast<uint32_t>(config.cache_store_rdma_listen_port)
+                : 0;
         if (!sender->init(config.messager_io_thread_count,
                           config.messager_io_thread_count,
-                          config.messager_worker_thread_count)) {
+                          config.messager_worker_thread_count,
+                          rdma_listen_port)) {
             RTP_LLM_LOG_ERROR("createBarexRdmaBackend: RdmaKVCacheSender init failed");
             return {};
         }
