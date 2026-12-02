@@ -339,15 +339,28 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
 
     const int batch_size = params.do_sample.size(0);
 
-    auto draft_token_ids  = draft_sampler_output.token_ids;
-    auto target_token_ids = target_sampler_output.token_ids;
+    auto       draft_token_ids         = draft_sampler_output.token_ids;
+    auto       draft_token_probs       = draft_sampler_output.all_probs;
+    auto       target_token_probs      = target_sampler_output.all_probs;
+    auto       draft_candidate_ids     = draft_sampler_output.all_probs_indices;
+    auto       target_candidate_ids    = target_sampler_output.all_probs_indices;
+    const bool draft_probs_point_mass  = draft_sampler_output.token_ids_are_point_mass;
+    const bool target_probs_point_mass = target_sampler_output.token_ids_are_point_mass;
 
-    auto       draft_token_probs      = draft_sampler_output.all_probs;
-    auto       target_token_probs     = target_sampler_output.all_probs;
-    const bool draft_probs_point_mass = draft_sampler_output.token_ids_are_point_mass;
+    if (draft_candidate_ids.defined() && !target_candidate_ids.defined()) {
+        // Target fell back to dense probabilities; expand compact draft probs to match.
+        auto dense = torch::zeros({draft_token_probs.size(0), draft_token_probs.size(1), target_token_probs.size(2)},
+                                  draft_token_probs.options());
+        dense.scatter_(2, draft_candidate_ids.to(torch::kLong), draft_token_probs);
+        draft_token_probs   = std::move(dense);
+        draft_candidate_ids = torch::Tensor();
+    }
 
-    buffer_holder_.hold_host(draft_token_ids);
-    auto draft_token_ids_d_t = draft_token_ids.to(target_device, true);
+    auto draft_token_ids_d_t = draft_token_ids;
+    if (!draft_token_ids_d_t.is_cuda()) {
+        buffer_holder_.hold_host(draft_token_ids_d_t);
+        draft_token_ids_d_t = draft_token_ids_d_t.to(target_device, true);
+    }
 
     auto target_token_ids_d_t = target_sampler_output.token_ids;
     if (!target_token_ids_d_t.is_cuda()) {
@@ -355,48 +368,102 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
         target_token_ids_d_t = target_token_ids_d_t.to(target_device, true);
     }
 
-    const auto& do_sample = params.do_sample;
-    buffer_holder_.hold_host(do_sample);
-    auto do_sample_d = do_sample.to(target_device, true);
+    // Pack do_sample (row 0) and force_mask (row 1) into a single pinned H2D upload.
+    auto do_sample_cpu = params.do_sample.is_cpu() && params.do_sample.scalar_type() == torch::kBool
+                                 && params.do_sample.is_contiguous() ?
+                             params.do_sample :
+                             params.do_sample.cpu().to(torch::kBool).contiguous();
+    auto force_accept_cpu =
+        params.force_accept.defined() ?
+            (params.force_accept.is_cpu() && params.force_accept.scalar_type() == torch::kBool
+                     && params.force_accept.is_contiguous() ?
+                 params.force_accept :
+                 params.force_accept.cpu().to(torch::kBool).contiguous()) :
+            torch::Tensor();
+    auto        masks          = torch::empty({2, (long)batch_size},
+                                      torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+    bool*       do_sample_ptr  = masks.data_ptr<bool>();
+    bool*       force_mask_ptr = do_sample_ptr + batch_size;
+    const bool* src_do_sample  = do_sample_cpu.data_ptr<bool>();
+    const bool* src_force =
+        force_accept_cpu.defined() && force_accept_cpu.numel() == batch_size ? force_accept_cpu.data_ptr<bool>() : nullptr;
+    bool has_force = false;
+    for (int idx = 0; idx < batch_size; ++idx) {
+        do_sample_ptr[idx]  = src_do_sample[idx];
+        force_mask_ptr[idx] = src_force != nullptr ? src_force[idx] : false;
+        has_force |= force_mask_ptr[idx];
+    }
+    buffer_holder_.hold_host(masks);
 
-    auto          rand_options      = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
-    torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
+    const bool finalize_in_kernel = execRejectionSamplingSupportsFinalize();
 
-    // Override per-stream uniform samples with seeded generator when random_seed is set,
-    // ensuring deterministic acceptance for reproducible iter_count.
-    {
-        int idx = 0;
-        for (const auto& gen : params.generators) {
-            if (gen.defined()) {
-                uniform_samples_d[idx] = torch::rand({(long)propose_step_ + 1}, gen, std::nullopt, rand_options);
-            }
-            idx++;
+    auto          rand_options  = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
+    const int64_t uniform_width = static_cast<int64_t>(propose_step_) + 1;
+
+    // Only stochastic, non-forced rows consume uniform_samples_d. Skip RNG
+    // launches completely on all-greedy / all-forced batches.
+    std::vector<bool> needs_uniform(static_cast<size_t>(batch_size), false);
+    bool              any_needs_uniform      = false;
+    bool              all_needed_rows_seeded = true;
+    for (int idx = 0; idx < batch_size; ++idx) {
+        const bool need    = do_sample_ptr[idx] && !(finalize_in_kernel && force_mask_ptr[idx]);
+        needs_uniform[idx] = need;
+        any_needs_uniform |= need;
+        if (need) {
+            const bool has_gen = static_cast<size_t>(idx) < params.generators.size() && params.generators[idx].defined();
+            all_needed_rows_seeded &= has_gen;
         }
     }
 
-    auto          draft_token_probs_d_t  = draft_token_probs;
-    auto          target_token_probs_d_t = target_token_probs;
-#if defined(USE_PPU) && USE_PPU
-    // The rejection kernel writes every output slot: accepted drafts, the
-    // first rejected/bonus token, and -1 padding for the rest. The accepted
-    // length is written for every row as well, so zero-initialization is dead.
-    torch::Tensor output_token_ids_d =
-        torch::empty({(long)batch_size, (long)propose_step_ + 1},
-                     torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false));
-    torch::Tensor output_accepted_token_num_d = torch::empty(
-        {(long)batch_size}, torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false));
-#else
-    torch::Tensor output_token_ids_d =
-        torch::zeros({(long)batch_size, (long)propose_step_ + 1},
-                     torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false));
-    torch::Tensor output_accepted_token_num_d = torch::zeros(
-        {(long)batch_size}, torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false));
-#endif
+    torch::Tensor uniform_samples_d;
+    if (!any_needs_uniform) {
+        const auto uniform_device =
+            target_device.is_cuda() ?
+                torch::Device(target_device.type(), cuda_graph::graphGetCurrentStream().device_index()) :
+                target_device;
+        if (!uniform_samples_buffer_.defined() || uniform_samples_buffer_.device() != uniform_device
+            || uniform_samples_buffer_.size(0) < batch_size || uniform_samples_buffer_.size(1) != uniform_width) {
+            uniform_samples_buffer_ = torch::zeros({(long)batch_size, uniform_width}, rand_options);
+        }
+        uniform_samples_d = uniform_samples_buffer_.narrow(0, 0, (long)batch_size);
+    } else {
+        if (all_needed_rows_seeded) {
+            uniform_samples_d = torch::zeros({(long)batch_size, uniform_width}, rand_options);
+        } else {
+            uniform_samples_d = torch::rand({(long)batch_size, uniform_width}, rand_options);
+        }
+        for (int idx = 0; idx < batch_size; ++idx) {
+            if (needs_uniform[idx] && static_cast<size_t>(idx) < params.generators.size()
+                && params.generators[idx].defined()) {
+                uniform_samples_d[idx].uniform_(0, 1, params.generators[idx]);
+            }
+        }
+    }
+
+    auto       masks_d      = masks.to(target_device, true);
+    auto       do_sample_d  = masks_d.select(0, 0);
+    const auto force_mask   = has_force ? masks_d.select(0, 1) : torch::Tensor();
+    auto       force_mask_d = finalize_in_kernel ? force_mask : torch::Tensor();
+
+    auto draft_token_probs_d_t  = draft_token_probs;
+    auto target_token_probs_d_t = target_token_probs;
+
+    auto          int_out_options = torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false);
+    const int64_t token_count     = static_cast<int64_t>(batch_size) * (propose_step_ + 1);
+    auto          result_d        = finalize_in_kernel ?
+                                        torch::empty({token_count + static_cast<int64_t>(batch_size)}, int_out_options) :
+                                        torch::Tensor();
+    auto          output_token_ids_d =
+        finalize_in_kernel ? result_d.narrow(0, 0, token_count).view({(long)batch_size, (long)(propose_step_ + 1)}) :
+                             torch::zeros({(long)batch_size, (long)propose_step_ + 1}, int_out_options);
+    auto output_accepted_token_num_d = finalize_in_kernel ? result_d.narrow(0, token_count, batch_size) :
+                                                            torch::zeros({(long)batch_size}, int_out_options);
 
     RTP_LLM_CHECK_WITH_INFO(draft_probs_point_mass
                                 || (draft_token_probs_d_t.defined() && draft_token_probs_d_t.dim() == 3),
                             "draft probabilities must be [B, steps, vocab] unless token ids define a point mass");
-    if (!draft_probs_point_mass && draft_token_probs_d_t.size(2) != target_token_probs_d_t.size(2)) {
+    if (!draft_probs_point_mass && !target_candidate_ids.defined()
+        && draft_token_probs_d_t.size(2) != target_token_probs_d_t.size(2)) {
         const int64_t target_vocab_size = target_token_probs_d_t.size(2);
         const int64_t num_spec          = draft_token_probs_d_t.size(1);
 
@@ -445,24 +512,18 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
             output_accepted_token_num_d,
             do_sample_d,
             draft_probs_point_mass,
+            target_probs_point_mass,
+            force_mask_d,
+            finalize_in_kernel,
+            draft_candidate_ids,
+            target_candidate_ids,
         });
     }
 
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling");
 
-    // forceSpAccept: override rejection sampling results for streams that requested
-    // forced acceptance — accept all draft tokens plus the target bonus token.
-    {
-        bool has_force = false;
-        auto force_mask =
-            torch::zeros({(long)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(target_device));
-        for (int idx = 0; idx < batch_size; ++idx) {
-            if (params.force_accept[idx].item<bool>()) {
-                force_mask[idx] = true;
-                has_force       = true;
-            }
-        }
-        if (has_force) {
+    if (!finalize_in_kernel) {
+        if (force_mask.defined()) {
             RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
             // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
             // Extract the bonus token at position propose_step for each batch item.
@@ -479,15 +540,15 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
                              torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
                              output_accepted_token_num_d);
         }
-    }
 
-    // use async sample here, we assume accept all tokens
-    // so we need to reset -1 to 0 in output_token_ids_d
+        // use async sample here, we assume accept all tokens
+        // so we need to reset -1 to 0 in output_token_ids_d
 #if defined(USE_PPU) && USE_PPU
-    output_token_ids_d.masked_fill_(output_token_ids_d == -1, 0);
+        output_token_ids_d.masked_fill_(output_token_ids_d == -1, 0);
 #else
-    output_token_ids_d.index_put_({output_token_ids_d == -1}, 0);
+        output_token_ids_d.index_put_({output_token_ids_d == -1}, 0);
 #endif
+    }
     sample_output.accept_tokens = output_token_ids_d;
     sample_output.accept_len    = output_accepted_token_num_d;
 }

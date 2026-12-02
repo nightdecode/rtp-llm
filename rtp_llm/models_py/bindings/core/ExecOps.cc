@@ -45,6 +45,7 @@ GreedyOutput     sampleGreedy(const GreedyParams& params);
 torch::Tensor    sampleFromProbs(const torch::Tensor& probabilities);
 BeamSearchOutput sampleBeamSearch(BeamSearchParams params);
 void             rejectionSampling(const RejectionSamplingParams& params);
+bool             rejectionSamplingSupportsFinalize();
 void             mappingDraft2Target(const MappingDraft2TargetParams& params);
 void             multiMergeCopy(const MultiMergeCopyParams& params);
 }  // namespace rtp_llm
@@ -918,6 +919,10 @@ BeamSearchOutput execSampleBeamSearch(BeamSearchParams params) {
 
 void execRejectionSampling(const RejectionSamplingParams& params) {
     rejectionSampling(params);
+}
+
+bool execRejectionSamplingSupportsFinalize() {
+    return rejectionSamplingSupportsFinalize();
 }
 
 void execMappingDraft2Target(const MappingDraft2TargetParams& params) {

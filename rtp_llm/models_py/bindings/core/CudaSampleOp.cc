@@ -91,11 +91,40 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
 
     const int64_t target_token_rows = batch_size * (num_speculative_tokens + 1);
 
+    const bool compact = params.target_probs_indices_d.defined();
+    if (compact) {
+        RTP_LLM_CHECK_WITH_INFO(!point_mass, "compact rejection sampling requires non-point-mass draft probabilities");
+        checkRejectionSamplingTensor(params.target_probs_indices_d, "target_probs_indices_d", torch::kInt32, 3);
+        checkSameDevice(params.target_probs_indices_d, "target_probs_indices_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.target_probs_indices_d.sizes() == params.target_probs_d.sizes(),
+                                "target_probs_indices_d shape must match target_probs_d");
+        if (params.draft_probs_indices_d.defined()) {
+            checkRejectionSamplingTensor(params.draft_probs_indices_d, "draft_probs_indices_d", torch::kInt32, 3);
+            checkSameDevice(params.draft_probs_indices_d, "draft_probs_indices_d", device);
+            RTP_LLM_CHECK_WITH_INFO(params.draft_probs_indices_d.sizes() == params.draft_probs_d.sizes(),
+                                    "draft_probs_indices_d shape must match draft_probs_d");
+        }
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(!params.draft_probs_indices_d.defined(),
+                                "draft_probs_indices_d requires compact target_probs_indices_d");
+    }
+
+    if (params.force_mask_d.defined()) {
+        checkRejectionSamplingTensor(params.force_mask_d, "force_mask_d", torch::kBool, 1);
+        checkSameDevice(params.force_mask_d, "force_mask_d", device);
+        RTP_LLM_CHECK_WITH_INFO(params.force_mask_d.size(0) == batch_size, "force_mask_d shape[0] mismatch");
+    }
+
     if (!point_mass) {
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(0) == batch_size, "draft_probs_d shape[0] mismatch");
         RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(1) == num_speculative_tokens,
                                 "draft_probs_d shape[1] mismatch");
-        RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(2) == target_vocab_size, "draft_probs_d shape[2] mismatch");
+        if (compact) {
+            RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(2) > 0, "draft_probs_d shape[2] must be positive");
+        } else {
+            RTP_LLM_CHECK_WITH_INFO(params.draft_probs_d.size(2) == target_vocab_size,
+                                    "draft_probs_d shape[2] mismatch");
+        }
     }
     RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(0) == batch_size, "uniform_samples_d shape[0] mismatch");
     RTP_LLM_CHECK_WITH_INFO(params.uniform_samples_d.size(1) == num_speculative_tokens + 1,
@@ -541,6 +570,10 @@ void rejectionSampling(const RejectionSamplingParams& params) {
     check_cuda_value(dispatchRejectionSampling(params, config, stream));
 }
 
+bool rejectionSamplingSupportsFinalize() {
+    return true;
+}
+
 void mappingDraft2Target(const MappingDraft2TargetParams& params) {
     if (!params.d2t_map.defined() || params.d2t_map.numel() == 0) {
         return;
@@ -935,6 +968,10 @@ hipError_t invokeRejectionSampling(DType*      draft_probs,
 namespace rtp_llm {
 
 void rejectionSampling(const RejectionSamplingParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(
+        !params.finalize_outputs && !params.target_probs_point_mass && !params.target_probs_indices_d.defined()
+            && !params.draft_probs_indices_d.defined(),
+        "ROCm rejectionSampling does not support finalize_outputs, point-mass target, or compact probs");
     auto config = validateRejectionSamplingParams(params);
     auto stream = at::hip::getCurrentHIPStream().stream();
 
@@ -956,6 +993,10 @@ void rejectionSampling(const RejectionSamplingParams& params) {
                                                stream,
                                                params.draft_probs_point_mass);
     RTP_LLM_CHECK_WITH_INFO(err == hipSuccess, "invokeRejectionSampling failed: %s", hipGetErrorString(err));
+}
+
+bool rejectionSamplingSupportsFinalize() {
+    return false;
 }
 
 void mappingDraft2Target(const MappingDraft2TargetParams& params) {
@@ -1229,6 +1270,10 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
 
 void rejectionSampling(const RejectionSamplingParams&) {
     RTP_LLM_CHECK_WITH_INFO(false, "rejection sampling is not supported on this device");
+}
+
+bool rejectionSamplingSupportsFinalize() {
+    return false;
 }
 
 void mappingDraft2Target(const MappingDraft2TargetParams& params) {

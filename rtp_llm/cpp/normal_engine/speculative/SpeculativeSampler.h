@@ -100,6 +100,8 @@ protected:
     // Reusable buffer for draft_probs vocab-padding when draft/target vocab sizes differ.
     // Grow-only; reused across batchSample calls to avoid per-forward GPU allocation in hot path.
     mutable torch::Tensor draft_probs_padding_buffer_;
+    // Reusable zero-filled uniform stand-in for all-greedy / all-forced batches.
+    mutable torch::Tensor uniform_samples_buffer_;
 };
 
 }  // namespace speculative

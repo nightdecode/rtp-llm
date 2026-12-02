@@ -123,6 +123,7 @@ std::pair<torch::Tensor, torch::Tensor> execDSparkMarkovStochasticChain(const to
 torch::Tensor    execPpuBf16LmHead(const torch::Tensor& hidden, const torch::Tensor& weight);
 BeamSearchOutput execSampleBeamSearch(BeamSearchParams params);
 void             execRejectionSampling(const RejectionSamplingParams& params);
+bool             execRejectionSamplingSupportsFinalize();
 void             execMappingDraft2Target(const MappingDraft2TargetParams& params);
 
 // ===================================================================

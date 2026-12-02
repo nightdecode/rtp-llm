@@ -416,6 +416,20 @@ struct RejectionSamplingParams {
      * false so verification uses the actual proposal distribution.
      */
     bool draft_probs_point_mass = false;
+    // True when target_probs_d is a degenerate point mass on the last column
+    // of target_token_ids_d (all-greedy verification skips materializing one-hot).
+    bool target_probs_point_mass = false;
+    // Optional [batch] bool CUDA mask overriding forced rows with all draft
+    // tokens + bonus token when finalize_outputs is true.
+    torch::Tensor force_mask_d;
+    // True folds force_mask override and -1 -> 0 padding reset into the CUDA
+    // rejection kernel so callers can pass uninitialized output buffers.
+    bool finalize_outputs = false;
+    // Optional DSpARK compact candidate vocabulary IDs:
+    // draft_probs_indices_d: [B, steps, K_draft] (or undefined for dense draft)
+    // target_probs_indices_d: [B, steps+1, K_target]
+    torch::Tensor draft_probs_indices_d;
+    torch::Tensor target_probs_indices_d;
 };
 
 struct RejectionSamplingLaunchConfig {

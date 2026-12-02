@@ -328,8 +328,37 @@ void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
     output                  = sampler.forward(params, draft_sampler_output, target_sampler_output);
     output.processor_errors = verify_result.processor_errors;
     applySpecLogitsAcceptLenCap(verify_result, target_sampler_output.token_ids, output);
-    output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
-    output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
+    const bool use_pinned = output.accept_tokens.is_cuda();
+    if (use_pinned && output.accept_len.is_cuda() && output.accept_tokens.is_contiguous()
+        && output.accept_len.is_contiguous() && output.accept_tokens.scalar_type() == torch::kInt32
+        && output.accept_len.scalar_type() == torch::kInt32
+        && output.accept_tokens.storage().is_alias_of(output.accept_len.storage())
+        && output.accept_tokens.storage_offset() == 0
+        && output.accept_len.storage_offset() == output.accept_tokens.numel()) {
+        const int64_t token_count = output.accept_tokens.numel();
+        const int64_t batch_size  = output.accept_len.numel();
+        auto          packed_d    = output.accept_tokens.as_strided({token_count + batch_size}, {1}, 0);
+        auto          packed_h    = torch::empty(
+            {token_count + batch_size},
+            torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+        packed_h.copy_(packed_d, /*non_blocking=*/true);
+        output.accept_tokens_cpu = packed_h.narrow(0, 0, token_count).view(output.accept_tokens.sizes());
+        output.accept_len_cpu    = packed_h.narrow(0, token_count, batch_size);
+    } else if (use_pinned) {
+        auto tokens_h = torch::empty(
+            output.accept_tokens.sizes(),
+            torch::TensorOptions().dtype(output.accept_tokens.scalar_type()).device(torch::kCPU).pinned_memory(true));
+        auto len_h = torch::empty(
+            output.accept_len.sizes(),
+            torch::TensorOptions().dtype(output.accept_len.scalar_type()).device(torch::kCPU).pinned_memory(true));
+        tokens_h.copy_(output.accept_tokens, /*non_blocking=*/true);
+        len_h.copy_(output.accept_len, /*non_blocking=*/true);
+        output.accept_tokens_cpu = std::move(tokens_h);
+        output.accept_len_cpu    = std::move(len_h);
+    } else {
+        output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
+        output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
+    }
     output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
     if (verify_result.consumed_event) {
         verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());

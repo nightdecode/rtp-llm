@@ -330,6 +330,102 @@ TEST(DFlashConfigTest, TypeIsDistinctAndRoundTrips) {
     EXPECT_FALSE(isBlockDraftType(SP_TYPE_MTP));
 }
 
+#if USING_CUDA
+TEST(SpeculativeSamplerFinalizeTest, InKernelFinalizeForceAcceptCompactRemapAndPointMass) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA unavailable";
+    }
+    ASSERT_TRUE(execRejectionSamplingSupportsFinalize());
+
+    constexpr int64_t bs    = 4;
+    constexpr int64_t gamma = 3;
+    constexpr int64_t k     = 64;
+    constexpr int64_t vocab = 4096;
+    const auto        cuda_f32  = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    const auto        cuda_i32  = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto        cuda_bool = torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA);
+
+    // 1. Compact remap + in-kernel finalize (force_mask + residual resample + -1->0 reset).
+    auto draft_ids   = torch::arange(0, k, cuda_i32).reshape({1, 1, k}).expand({bs, gamma, k}).contiguous();
+    auto draft_probs = torch::full({bs, gamma, k}, 1.0f / static_cast<float>(k), cuda_f32);
+    auto draft_toks  = torch::zeros({bs, gamma}, cuda_i32);  // draft token 0 is at slot 0 of draft_ids.
+    auto target_ids  = torch::arange(0, k, cuda_i32).reshape({1, 1, k}).expand({bs, gamma + 1, k}).contiguous();
+    auto target_probs = torch::full({bs, gamma + 1, k}, 1.0f / static_cast<float>(k), cuda_f32);
+
+    // Row 1 step 0: disjoint target candidate IDs {2000, 2001, ...}, target prob concentrated on {2000, 2001}.
+    constexpr int32_t res_a = 2000;
+    constexpr int32_t res_b = 2001;
+    target_ids[1][0].copy_(torch::arange(res_a, res_a + k, cuda_i32));
+    target_probs[1][0].zero_();
+    target_probs[1][0][0] = 0.6f;
+    target_probs[1][0][1] = 0.4f;
+
+    auto target_toks = torch::full({bs * (gamma + 1), 1}, 77, cuda_i32);
+    auto uniform     = torch::full({bs, gamma + 1}, 0.5f, cuda_f32);
+    auto do_sample   = torch::ones({bs}, cuda_bool);
+    auto force_mask  = torch::zeros({bs}, cuda_bool);
+    force_mask[0]    = true;
+    auto out_tokens  = torch::full({bs, gamma + 1}, -9, cuda_i32);
+    auto out_len     = torch::full({bs}, -9, cuda_i32);
+
+    execRejectionSampling({draft_probs,
+                           draft_toks,
+                           uniform,
+                           target_probs,
+                           target_toks,
+                           out_tokens,
+                           out_len,
+                           do_sample,
+                           /*draft_probs_point_mass=*/false,
+                           /*target_probs_point_mass=*/false,
+                           force_mask,
+                           /*finalize_outputs=*/true,
+                           draft_ids,
+                           target_ids});
+
+    auto out_tokens_cpu = out_tokens.cpu();
+    auto out_len_cpu    = out_len.cpu();
+    EXPECT_EQ(out_len_cpu[0].item<int32_t>(), gamma + 1);
+    EXPECT_EQ(out_tokens_cpu[0][gamma].item<int32_t>(), 77);
+    EXPECT_EQ(out_len_cpu[1].item<int32_t>(), 1);
+    const int32_t res_tok = out_tokens_cpu[1][0].item<int32_t>();
+    EXPECT_TRUE(res_tok == res_a || res_tok == res_b);
+    for (int64_t s = 1; s < gamma + 1; ++s) {
+        EXPECT_EQ(out_tokens_cpu[1][s].item<int32_t>(), 0);
+    }
+    for (int64_t r = 2; r < bs; ++r) {
+        EXPECT_EQ(out_len_cpu[r].item<int32_t>(), gamma + 1);
+    }
+    EXPECT_FALSE(out_tokens_cpu.eq(-1).any().item<bool>());
+
+    // 2. All-greedy point-mass target & draft via SpeculativeSampler::forward.
+    auto greedy_draft_toks = torch::tensor({{10, 20, 30}, {40, 50, 60}}, cuda_i32);
+    auto greedy_target_toks =
+        torch::tensor({10, 20, 31, 99, 40, 50, 60, 88}, cuda_i32).reshape({2 * (gamma + 1), 1});
+    SamplerOutput draft_out;
+    draft_out.token_ids                = greedy_draft_toks;
+    draft_out.token_ids_are_point_mass = true;
+    SamplerOutput target_out;
+    target_out.token_ids                = greedy_target_toks;
+    target_out.all_probs                = torch::empty({2, gamma + 1, vocab}, cuda_f32);
+    target_out.token_ids_are_point_mass = true;
+
+    SpeculativeSamplingParams params;
+    params.do_sample    = torch::zeros({2}, torch::kBool);
+    params.force_accept = torch::tensor({false, true}, torch::kBool);
+
+    SpeculativeSampler sampler(torch::Tensor(), gamma);
+    auto               res = sampler.forward(params, draft_out, target_out);
+    auto               res_toks = res.accept_tokens.cpu();
+    auto               res_len  = res.accept_len.cpu();
+    EXPECT_EQ(res_len[0].item<int32_t>(), 3);
+    EXPECT_EQ(res_toks[0][2].item<int32_t>(), 31);
+    EXPECT_EQ(res_toks[0][3].item<int32_t>(), 0);
+    EXPECT_EQ(res_len[1].item<int32_t>(), gamma + 1);
+    EXPECT_EQ(res_toks[1][gamma].item<int32_t>(), 88);
+}
+#endif
+
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm
