@@ -30,7 +30,7 @@ def _mhc_pre_big_fuse(
 ):
     num_tokens = T.dynamic("num_tokens")
     mhc_mult3 = mhc_mult * (2 + mhc_mult)
-    hidden_block = math.gcd(512, hidden_size)
+    hidden_block = math.gcd(1024, hidden_size)
 
     @T.prim_func
     def mhc_pre_big_fuse(
@@ -91,10 +91,6 @@ def _mhc_pre_big_fuse(
                         mixes[j] = T.cast(T.cast(mixes[j], T.bfloat16), T.float32)
                 T.copy(mixes, mixes_shared, disable_tma=True)
 
-            # Publish mixes_shared across all threads before consumers read it.
-            T.sync_threads()
-
-            if T.get_thread_binding() < 32:
                 for j in T.Parallel(mhc_mult):
                     pre_mix_shared[j] = (
                         T.sigmoid(
@@ -163,18 +159,14 @@ def _mhc_pre_big_fuse(
             T.sync_threads()
 
             ###################################################################
-            # _mhc_pre_apply_mix_fwd (uniform across all threads, synchronous)
-            xs = T.alloc_shared((mhc_mult, hidden_block), T.bfloat16)
+            # _mhc_pre_apply_mix_fwd (uniform across all threads, direct-to-reg)
             if fuse_norm:
                 output_shared = T.alloc_shared(hidden_size, T.bfloat16)
-                ws = T.alloc_shared(hidden_block, T.bfloat16)
                 sumsq_per_pos = T.alloc_fragment(hidden_block, T.float32)
                 T.clear(sumsq_per_pos)
             for i0_h in T.serial(hidden_size // hidden_block):
                 xl = T.alloc_fragment((mhc_mult, hidden_block), T.float32)
-                T.copy(residual[pid, 0, i0_h * hidden_block], xs, disable_tma=True)
-                T.sync_threads()
-                T.copy(xs, xl, disable_tma=True)
+                T.copy(residual[pid, 0, i0_h * hidden_block], xl, disable_tma=True)
 
                 ol = T.alloc_fragment(hidden_block, T.float32)
                 T.clear(ol)
@@ -189,32 +181,23 @@ def _mhc_pre_big_fuse(
                     # rounded to BF16 before RMSNorm computes both its
                     # numerator and denominator.
                     for i1_h in T.Parallel(hidden_block):
-                        output_shared[i0_h * hidden_block + i1_h] = T.cast(
-                            ol[i1_h], T.bfloat16
-                        )
+                        rounded_bf16 = T.cast(ol[i1_h], T.bfloat16)
+                        output_shared[i0_h * hidden_block + i1_h] = rounded_bf16
+                        rounded = T.cast(rounded_bf16, T.float32)
+                        sumsq_per_pos[i1_h] += rounded * rounded
                 else:
                     T.copy(
                         ol, layer_input[pid, i0_h * hidden_block], disable_tma=True
                     )
-                T.sync_threads()
 
             if fuse_norm:
-                # Keep the official flat/strided reduction order explicit.
-                for i1_h in T.Parallel(hidden_block):
-                    for i0_h in T.serial(hidden_size // hidden_block):
-                        rounded = T.cast(
-                            output_shared[i0_h * hidden_block + i1_h], T.float32
-                        )
-                        sumsq_per_pos[i1_h] += rounded * rounded
                 sumsq = T.alloc_fragment(1, T.float32)
                 T.reduce_sum(sumsq_per_pos, sumsq, dim=0)
                 inv_rms = T.alloc_fragment(1, T.float32)
                 inv_rms[0] = T.rsqrt(sumsq[0] / hidden_size + norm_eps)
                 for i0_h in T.serial(hidden_size // hidden_block):
                     wl = T.alloc_fragment(hidden_block, T.float32)
-                    T.copy(norm_weight[i0_h * hidden_block], ws, disable_tma=True)
-                    T.sync_threads()
-                    T.copy(ws, wl, disable_tma=True)
+                    T.copy(norm_weight[i0_h * hidden_block], wl, disable_tma=True)
                     normalized = T.alloc_fragment(hidden_block, T.float32)
                     for i1_h in T.Parallel(hidden_block):
                         normalized[i1_h] = (
@@ -229,6 +212,5 @@ def _mhc_pre_big_fuse(
                         layer_input[pid, i0_h * hidden_block],
                         disable_tma=True,
                     )
-                    T.sync_threads()
 
     return mhc_pre_big_fuse
