@@ -350,7 +350,24 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                               && (reinterpret_cast<uintptr_t>(row_out) % 16 == 0) && ((d & 3u) == 0);
     const uint32_t d4 = d >> 2;
 
-    if (p >= 1.0f) {
+    if (p == 1.0f) {
+        if (row_out != row_in) {
+            if (aligned_vec4) {
+                const float4* in4  = reinterpret_cast<const float4*>(row_in);
+                float4*       out4 = reinterpret_cast<float4*>(row_out);
+                for (uint32_t i = tx; i < d4; i += BLOCK_THREADS) {
+                    out4[i] = in4[i];
+                }
+            } else {
+                for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+                    row_out[i] = row_in[i];
+                }
+            }
+        }
+        return;
+    }
+
+    if (p > 1.0f) {
         float thread_sum = 0.0f;
         if (aligned_vec4) {
             const float4* in4 = reinterpret_cast<const float4*>(row_in);
