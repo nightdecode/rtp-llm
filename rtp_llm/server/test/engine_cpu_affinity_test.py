@@ -51,6 +51,23 @@ class EngineCpuAffinityTest(TestCase):
             self.assertEqual(self.plan({0: 0, 1: 1, 2: 3}, {0, 4, 8, 13}), {})
         self.assertIn("no free physical core in NUMA 0", logs.output[0])
 
+    def test_single_numa_cpuset_falls_back_to_allowed_physical_cores(self):
+        # Container cpuset only allows NUMA 0 CPUs {0, 1, 8, 9} while rank 0/2 sit on NUMA 1.
+        # Local NUMA 0 ranks claim distinct cores first, then NUMA 1 ranks fall back to remaining
+        # free physical cores in the allowed mask.
+        self.write("devices/system/node/node0/cpulist", "0-3,8-11")
+        for siblings in ((2, 10), (3, 11)):
+            for cpu in siblings:
+                self.write(
+                    f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list",
+                    f"{siblings[0]},{siblings[1]}",
+                )
+        plan = self.plan({0: 0, 1: 1, 2: 2, 3: 3}, {0, 1, 2, 3, 8, 9, 10, 11})
+        self.assertEqual(
+            {rank: (p.numa_node, p.cpu) for rank, p in plan.items()},
+            {1: (0, 0), 3: (0, 1), 0: (1, 2), 2: (1, 3)},
+        )
+
     def test_unknown_numa_skips_all_local_ranks(self):
         self.write(f"bus/pci/devices/{self.devices[1]}/numa_node", "-1")
         with self.assertLogs(level="WARNING") as logs:

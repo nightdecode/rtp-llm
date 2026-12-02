@@ -2,7 +2,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Mapping, NamedTuple
+from typing import Mapping, NamedTuple, Optional
 
 
 class EngineCpuPlacement(NamedTuple):
@@ -52,14 +52,9 @@ def plan_engine_cpu_affinity(
             raise ValueError("the requested engine CPU list must cover local ranks within the CPU mask")
         used_cores = set()
         plan = {}
-        for index, (rank, device_id) in enumerate(sorted(rank_devices.items())):
-            pci_bdf = _device_pci_bdf(device_id)
-            node = int((sysfs / "bus/pci/devices" / pci_bdf / "numa_node").read_text())
-            if node < 0:
-                raise ValueError(f"NUMA node is unknown for PCI device {pci_bdf}")
-            candidates = [cpus[index]] if cpus is not None else allowed & _read_cpus(
-                sysfs / f"devices/system/node/node{node}/cpulist"
-            )
+        fallback_ranks = []
+
+        def pick_free_core(candidates: set[int]) -> Optional[int]:
             for cpu in sorted(candidates):
                 siblings = _read_cpus(
                     sysfs / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
@@ -69,12 +64,50 @@ def plan_engine_cpu_affinity(
                 core = min(siblings)
                 if core not in used_cores:
                     used_cores.add(core)
-                    plan[rank] = EngineCpuPlacement(device_id, pci_bdf, node, cpu)
-                    break
-            else:
-                if cpus is not None:
-                    raise ValueError(f"requested CPU {cpus[index]} shares a physical core with another engine")
+                    return cpu
+            return None
+
+        for index, (rank, device_id) in enumerate(sorted(rank_devices.items())):
+            pci_bdf = _device_pci_bdf(device_id)
+            node = int((sysfs / "bus/pci/devices" / pci_bdf / "numa_node").read_text())
+            if node < 0:
+                raise ValueError(f"NUMA node is unknown for PCI device {pci_bdf}")
+            if cpus is not None:
+                cpu = pick_free_core({cpus[index]})
+                if cpu is None:
+                    raise ValueError(
+                        f"requested CPU {cpus[index]} shares a physical core with another engine"
+                    )
+                plan[rank] = EngineCpuPlacement(device_id, pci_bdf, node, cpu)
+                continue
+            local_candidates = allowed & _read_cpus(
+                sysfs / f"devices/system/node/node{node}/cpulist"
+            )
+            if not local_candidates:
+                # Container cpuset excludes this device's NUMA node entirely (e.g. single-NUMA
+                # container on a dual-socket host); defer to pass 2 so NUMA-local ranks claim
+                # their local cores first.
+                fallback_ranks.append((rank, device_id, pci_bdf, node))
+                continue
+            cpu = pick_free_core(local_candidates)
+            if cpu is None:
                 raise ValueError(f"rank {rank} has no free physical core in NUMA {node}")
+            plan[rank] = EngineCpuPlacement(device_id, pci_bdf, node, cpu)
+
+        for rank, device_id, pci_bdf, node in fallback_ranks:
+            cpu = pick_free_core(allowed)
+            if cpu is None:
+                raise ValueError(
+                    f"rank {rank} has no free physical core in NUMA {node} or allowed cpuset"
+                )
+            logging.info(
+                "Engine CPU affinity cross-NUMA fallback: rank=%d device=%d device_numa=%d -> cpu=%d",
+                rank,
+                device_id,
+                node,
+                cpu,
+            )
+            plan[rank] = EngineCpuPlacement(device_id, pci_bdf, node, cpu)
         return plan
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
         logging.warning("Engine CPU affinity skipped for local ranks: %s", error)
