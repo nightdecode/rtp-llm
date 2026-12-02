@@ -154,8 +154,11 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                                      inputs.cum_log_probs;
 
     size_t from_batch_idx_in = 0, to_batch_idx_in = 0;
-    size_t from_batch_idx_out      = 0;
-    auto&  greedy_sampling_buffers = nextGreedySamplingBuffers(inputs.batch_size);
+    size_t from_batch_idx_out    = 0;
+    bool   all_groups_point_mass = inputs.all_probs_point_mass && inputs.all_probs.defined()
+                                 && !inputs.return_original_all_probs && !inputs.cum_log_probs.defined()
+                                 && !inputs.all_probs_indices.defined();
+    auto& greedy_sampling_buffers = nextGreedySamplingBuffers(inputs.batch_size);
     struct GreedySamplingBufferGuard {
         Sampler* sampler = nullptr;
         ~GreedySamplingBufferGuard() {
@@ -219,6 +222,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
             auto frequency_penalty    = mayOptNarrow(inputs.frequency_penalty, from_batch_idx_in, batch_size_in);
             auto no_repeat_ngram_size = mayOptNarrow(inputs.no_repeat_ngram_size, from_batch_idx_in, batch_size_in);
             auto all_probs            = mayOptNarrow(inputs.all_probs, from_batch_idx_in, batch_size_in);
+            auto all_probs_indices    = mayOptNarrow(inputs.all_probs_indices, from_batch_idx_in, batch_size_in);
             auto do_sample            = mayOptNarrow(inputs.do_sample, from_batch_idx_in, batch_size_in);
             auto generator            = std::vector<at::Generator>{inputs.generator.begin() + from_batch_idx_in,
                                                                    inputs.generator.begin() + from_batch_idx_in + batch_size_in};
@@ -251,7 +255,11 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                  do_sample,
                  generator,
                  greedy_sampling_buffer_ptr,
-                 inputs.skip_logits_probs_restore});
+                 inputs.skip_logits_probs_restore,
+                 all_groups_point_mass,
+                 inputs.force_topk,
+                 all_probs_indices});
+            all_groups_point_mass = all_groups_point_mass && greedy_output.all_probs_point_mass;
             if (greedy_output.success.defined()) {
                 success.copy_(greedy_output.success);
             } else {
@@ -263,6 +271,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                 token_ids_out.copy_(token_ids_in);
             }
         } else {
+            all_groups_point_mass = false;
             RTP_LLM_LOG_DEBUG("current_num_beams_in is %d", cur_num_beams_in);
             RTP_LLM_LOG_DEBUG("current_num_beams_out is %d", cur_num_beams_out);
             RTP_LLM_LOG_DEBUG("current_beam_batch is %d", beam_batch_size);
@@ -327,8 +336,10 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                                                      std::move(all_beam_indices),
                                                      std::move(all_success),
                                                      std::move(processor_errors)});
+    output.token_ids_are_point_mass = all_groups_point_mass;
     output.raw_logprobs_logits      = inputs.raw_logprobs_logits;
     output.raw_logprobs_row_indices = inputs.raw_logprobs_row_indices;
+    output.all_probs_indices        = std::move(inputs.all_probs_indices);
     return output;
 }
 

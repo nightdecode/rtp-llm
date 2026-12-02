@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #if USING_CUDA
@@ -12,6 +13,52 @@
 
 namespace rtp_llm {
 namespace speculative {
+
+int dsparkForceTopK() {
+    const char* env = std::getenv("RTP_LLM_DSPARK_FORCE_TOPK");
+    if (env == nullptr || env[0] == '\0') {
+        env = std::getenv("DSV4_PPU_COMPACT_TOPK");
+    }
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    char*      end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') {
+        return 0;
+    }
+    if (val == 512 || val == 1024 || val == 4096) {
+        return static_cast<int>(val);
+    }
+    return 0;
+}
+
+bool dsparkHasMixedSamplingParams(const std::list<GenerateStreamPtr>& streams) {
+    if (streams.size() <= 1) {
+        return false;
+    }
+    bool    initialized = false;
+    bool    ref_stoch   = false;
+    int32_t ref_top_k   = 0;
+    float   ref_top_p   = 1.0f;
+    for (const auto& stream : streams) {
+        const auto& cfg        = *stream->generateConfig();
+        const bool  stochastic = cfg.stochastic();
+        const int32_t top_k    = stochastic ? (cfg.top_k > 0 ? cfg.top_k : 0) : 1;
+        const float   top_p    = (!stochastic || std::abs(cfg.top_p) < 1e-7f || std::abs(cfg.top_p - 1.0f) < 1e-7f) ?
+                                     1.0f :
+                                     cfg.top_p;
+        if (!initialized) {
+            ref_stoch   = stochastic;
+            ref_top_k   = top_k;
+            ref_top_p   = top_p;
+            initialized = true;
+        } else if (stochastic != ref_stoch || top_k != ref_top_k || std::abs(top_p - ref_top_p) > 1e-7f) {
+            return true;
+        }
+    }
+    return false;
+}
 
 FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int top_k) {
     FastTopKSamplerOutput output;

@@ -1,5 +1,6 @@
 #include "rtp_llm/models_py/bindings/common/kernels/sampling_penalty_kernels.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/sampling/compact_fp32_topk.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/sampling.h"
 #include "rtp_llm/models_py/bindings/cuda/ops/tests/CudaTestUtils.h"
 #include "rtp_llm/models_py/bindings/common/kernels/banRepeatNgram.h"
@@ -1113,5 +1114,290 @@ TEST_F(CudaSamplerTest, testCompactOutputPreservesTokensProbabilitiesRngAndPenal
                 }
             }
         }
+    }
+}
+
+TEST_F(CudaSamplerTest, testCompactFp32TopKExactAndEdgeCases) {
+    auto fopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+
+    auto verify_exact_topk = [](const torch::Tensor& logits, int64_t k) {
+        const int64_t rows = logits.size(0);
+        const int64_t v    = logits.size(1);
+        auto          idx  = torch::empty({rows, k}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32));
+        auto          vals = compact_fp32_topk_into_i32(logits, idx, k);
+        check_cuda_error();
+
+        auto clean = torch::where(
+            torch::isnan(logits), torch::full_like(logits, -std::numeric_limits<float>::infinity()), logits);
+        auto ref_vals   = std::get<0>(torch::topk(clean, k, -1, /*largest=*/true, /*sorted=*/true)).cpu();
+        auto got_sorted = std::get<0>(torch::sort(
+                              torch::where(torch::isnan(vals),
+                                           torch::full_like(vals, -std::numeric_limits<float>::infinity()),
+                                           vals),
+                              -1,
+                              /*descending=*/true))
+                              .cpu();
+        auto idx_cpu    = idx.cpu();
+        auto vals_cpu   = vals.cpu();
+        auto logits_cpu = logits.cpu();
+
+        for (int64_t r = 0; r < rows; ++r) {
+            std::vector<int32_t> seen(k);
+            for (int64_t j = 0; j < k; ++j) {
+                const int32_t col = idx_cpu[r][j].item<int32_t>();
+                ASSERT_GE(col, 0) << "row=" << r << " j=" << j;
+                ASSERT_LT(col, v) << "row=" << r << " j=" << j;
+                seen[j] = col;
+                const float got_v = vals_cpu[r][j].item<float>();
+                const float ref_v = logits_cpu[r][col].item<float>();
+                if (std::isnan(ref_v)) {
+                    ASSERT_TRUE(std::isnan(got_v));
+                } else {
+                    ASSERT_EQ(got_v, ref_v) << "row=" << r << " j=" << j << " col=" << col;
+                }
+            }
+            std::sort(seen.begin(), seen.end());
+            ASSERT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end()) << "duplicate index in row=" << r;
+            ASSERT_TRUE(torch::equal(got_sorted[r], ref_vals[r])) << "top-K multiset mismatch at row=" << r << " k=" << k;
+        }
+    };
+
+    // 1. Realistic LLM logits at full DeepSeek-V4 vocab (129280) for K in {512, 1024, 4096}.
+    torch::manual_seed(20261202);
+    auto llm_logits = torch::randn({8, 129280}, fopt) * 3.0f;
+    llm_logits.slice(1, 0, 16).add_(12.0f);
+    for (int64_t k : {int64_t{512}, int64_t{1024}, int64_t{4096}}) {
+        verify_exact_topk(llm_logits, k);
+    }
+
+    // 2. Non-multiple-of-4 vocab size.
+    auto unaligned_logits = torch::randn({5, 10003}, fopt) * 2.5f;
+    verify_exact_topk(unaligned_logits, 512);
+
+    // 3. Edge cases: smem ties (<= 2048), streaming ties (> 2048), all zeros / -0.0, NaN & +/-inf.
+    auto edge = torch::zeros({5, 8192}, fopt);
+    edge.select(0, 0).slice(0, 0, 4096).fill_(-0.0f);
+    edge.select(0, 1).fill_(-5.0f);
+    edge.select(0, 1).slice(0, 0, 200).fill_(10.0f);
+    edge.select(0, 1).slice(0, 200, 800).fill_(3.25f);
+    edge.select(0, 2).fill_(-5.0f);
+    edge.select(0, 2).slice(0, 0, 100).fill_(12.0f);
+    edge.select(0, 2).slice(0, 100, 3100).fill_(1.5f);
+    auto fine = torch::linspace(4.0f, 4.0005f, 1500, fopt);
+    edge.select(0, 3).fill_(-10.0f);
+    edge.select(0, 3).slice(0, 0, 1500).copy_(fine);
+    edge.select(0, 4).copy_(torch::randn({8192}, fopt));
+    edge[4][17]  = std::numeric_limits<float>::infinity();
+    edge[4][19]  = -std::numeric_limits<float>::infinity();
+    edge[4][23]  = std::numeric_limits<float>::quiet_NaN();
+    edge[4][500] = std::numeric_limits<float>::quiet_NaN();
+    verify_exact_topk(edge, 512);
+    verify_exact_topk(edge, 1024);
+}
+
+TEST_F(CudaSamplerTest, testFusedSoftmaxTopPSamplingMatchesReference) {
+    auto fopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+    auto iopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    auto bopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBool);
+
+    for (int64_t width : {int64_t{512}, int64_t{1024}, int64_t{4096}}) {
+        torch::manual_seed(77000 + width);
+        constexpr int64_t rows   = 6;
+        auto              logits = torch::randn({rows, width}, fopt) * 2.5f;
+        logits.slice(1, 0, 8).add_(6.0f);
+
+        auto top_p_gpu = torch::tensor({0.5f, 0.90f, 0.95f, 0.99f, 1.0f, 0.85f}, fopt);
+        auto scale_gpu = torch::tensor({1.0f, 1.25f, 0.8f, 1.0f, 1.5f, 0.7f}, fopt);
+        auto q_out     = torch::empty_like(logits);
+        auto tok_out   = torch::empty({rows}, iopt);
+        auto ok_out    = torch::empty({rows}, bopt);
+
+        fused_softmax_top_p_sampling(logits,
+                                     q_out,
+                                     tok_out,
+                                     top_p_gpu,
+                                     1.0,
+                                     scale_gpu,
+                                     1.0,
+                                     std::nullopt,
+                                     12345ULL,
+                                     std::nullopt,
+                                     0ULL,
+                                     ok_out,
+                                     reinterpret_cast<int64_t>(at::cuda::getCurrentCUDAStream().stream()));
+        check_cuda_error();
+        ASSERT_TRUE(ok_out.cpu().all().item<bool>()) << "width=" << width;
+
+        auto ref_probs  = torch::softmax(logits * scale_gpu.unsqueeze(1), -1).contiguous();
+        auto ref_renorm = torch::empty_like(ref_probs);
+        top_p_renorm_probs(ref_probs,
+                           ref_renorm,
+                           top_p_gpu,
+                           1.0,
+                           reinterpret_cast<int64_t>(at::cuda::getCurrentCUDAStream().stream()));
+        check_cuda_error();
+
+        auto q_cpu   = q_out.cpu();
+        auto ref_cpu = ref_renorm.cpu();
+        auto tok_cpu = tok_out.cpu();
+        for (int64_t r = 0; r < rows; ++r) {
+            EXPECT_NEAR(q_cpu[r].sum().item<float>(), 1.0f, 1e-4f) << "width=" << width << " row=" << r;
+            const int32_t tok = tok_cpu[r].item<int32_t>();
+            ASSERT_GE(tok, 0);
+            ASSERT_LT(tok, width);
+            EXPECT_GT(q_cpu[r][tok].item<float>(), 0.0f) << "width=" << width << " row=" << r;
+            const float max_diff = (q_cpu[r] - ref_cpu[r]).abs().max().item<float>();
+            EXPECT_LT(max_diff, 5e-4f) << "width=" << width << " row=" << r;
+        }
+    }
+}
+
+TEST_F(CudaSamplerTest, testCompactGreedySampleEndToEndAndMicrobench) {
+    auto fopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+    auto iopt = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+
+    constexpr int64_t rows  = 12;
+    constexpr int64_t vocab = 129280;
+    constexpr int64_t k     = 1024;
+    torch::manual_seed(90901);
+    auto logits = torch::randn({rows, vocab}, fopt) * 3.0f;
+    logits.slice(1, 0, 32).add_(10.0f);
+
+    auto lengths     = pinnedIntTensor(std::vector<int32_t>(rows, 1));
+    auto token_ids   = torch::zeros({rows, 1}, iopt);
+    auto top_k       = pinnedIntTensor(std::vector<int32_t>(rows, 0));
+    auto top_p       = pinnedFloatTensor(std::vector<float>{0.95f, 0.95f, 0.9f, 1.0f, 0.95f, 0.8f,
+                                                            0.95f, 0.95f, 0.9f, 1.0f, 0.95f, 0.8f});
+    auto temperature = pinnedFloatTensor(std::vector<float>{1.0f, 0.7f, 1.2f, 1.0f, 0.8f, 1.0f,
+                                                            1.0f, 0.7f, 1.2f, 1.0f, 0.8f, 1.0f});
+    auto compact_p   = torch::empty({rows, k}, fopt);
+    auto compact_idx = torch::empty({rows, k}, iopt);
+    std::vector<at::Generator> generators(rows);
+    for (int64_t i = 0; i < rows; ++i) {
+        generators[i] = torch::make_generator<at::CUDAGeneratorImpl>();
+        generators[i].set_current_seed(55500 + i);
+    }
+
+    GreedyParams params;
+    params.logits                    = logits.clone();
+    params.input_lengths             = lengths;
+    params.sequence_lengths          = lengths;
+    params.token_ids                 = token_ids;
+    params.step                      = 0;
+    params.top_k                     = top_k;
+    params.top_p                     = top_p;
+    params.temperature               = temperature;
+    params.output_all_probs          = compact_p;
+    params.generator                 = generators;
+    params.skip_logits_probs_restore = true;
+    params.force_topk                = k;
+    params.output_all_probs_indices  = compact_idx;
+
+    auto out = execSampleGreedy(params);
+    check_cuda_error();
+    ASSERT_TRUE(!out.success.defined() || out.success.cpu().all().item<bool>());
+    ASSERT_FALSE(out.all_probs_point_mass);
+
+    auto tok_cpu = token_ids.select(1, 0).cpu();
+    auto idx_cpu = compact_idx.cpu();
+    auto p_cpu   = compact_p.cpu();
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t tok = tok_cpu[r].item<int32_t>();
+        ASSERT_GE(tok, 0);
+        ASSERT_LT(tok, vocab);
+        EXPECT_NEAR(p_cpu[r].sum().item<float>(), 1.0f, 1e-4f);
+        bool  found = false;
+        float prob  = 0.0f;
+        for (int64_t j = 0; j < k; ++j) {
+            if (idx_cpu[r][j].item<int32_t>() == tok) {
+                found = true;
+                prob  = p_cpu[r][j].item<float>();
+                break;
+            }
+        }
+        EXPECT_TRUE(found) << "sampled token not in compact candidates at row=" << r;
+        EXPECT_GT(prob, 0.0f) << "sampled token has zero prob at row=" << r;
+    }
+
+    if (std::getenv("RUN_COMPACT_TOPK_BENCH") != nullptr) {
+        auto        stream = at::cuda::getCurrentCUDAStream().stream();
+        cudaEvent_t ev_s, ev_e;
+        cudaEventCreate(&ev_s);
+        cudaEventCreate(&ev_e);
+        constexpr int kWarmup = 30;
+        constexpr int kIters  = 100;
+        auto          time_us = [&](auto&& fn) -> float {
+            for (int i = 0; i < kWarmup; ++i)
+                fn();
+            cudaStreamSynchronize(stream);
+            cudaEventRecord(ev_s, stream);
+            for (int i = 0; i < kIters; ++i)
+                fn();
+            cudaEventRecord(ev_e, stream);
+            cudaEventSynchronize(ev_e);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev_s, ev_e);
+            return (ms * 1000.0f) / static_cast<float>(kIters);
+        };
+        for (int64_t bench_rows : {int64_t{48}, int64_t{96}, int64_t{144}, int64_t{192}}) {
+            auto b_logits = torch::randn({bench_rows, vocab}, fopt) * 3.0f;
+            b_logits.slice(1, 0, 32).add_(10.0f);
+            auto b_probs  = torch::empty_like(b_logits);
+            auto b_renorm = torch::empty_like(b_logits);
+            auto b_top_p  = torch::full({bench_rows}, 0.95f, fopt);
+            auto b_tok    = torch::empty({bench_rows}, iopt);
+            auto b_ok     = torch::empty({bench_rows}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBool));
+            const float full_us = time_us([&]() {
+                torch::softmax_out(b_probs, b_logits, -1);
+                top_p_renorm_probs(b_probs, b_renorm, b_top_p, 1.0, reinterpret_cast<int64_t>(stream));
+                top_p_sampling_from_probs(b_probs,
+                                          b_tok,
+                                          b_ok,
+                                          std::nullopt,
+                                          b_top_p,
+                                          1.0,
+                                          true,
+                                          std::nullopt,
+                                          42ULL,
+                                          std::nullopt,
+                                          0ULL,
+                                          reinterpret_cast<int64_t>(stream));
+            });
+            for (int64_t bk : {int64_t{512}, int64_t{1024}, int64_t{4096}}) {
+                auto        c_idx   = torch::empty({bench_rows, bk}, iopt);
+                auto        c_val   = torch::empty({bench_rows, bk}, fopt);
+                auto        c_q     = torch::empty({bench_rows, bk}, fopt);
+                const float topk_us = time_us([&]() {
+                    invokeCompactFp32TopK(b_logits.data_ptr<float>(),
+                                          c_val.data_ptr<float>(),
+                                          c_idx.data_ptr<int32_t>(),
+                                          bench_rows,
+                                          vocab,
+                                          static_cast<int32_t>(bk),
+                                          stream);
+                });
+                const float fused_us = time_us([&]() {
+                    fused_softmax_top_p_sampling(c_val,
+                                                 c_q,
+                                                 b_tok,
+                                                 b_top_p,
+                                                 1.0,
+                                                 std::nullopt,
+                                                 1.0,
+                                                 std::nullopt,
+                                                 42ULL,
+                                                 std::nullopt,
+                                                 0ULL,
+                                                 b_ok,
+                                                 reinterpret_cast<int64_t>(stream));
+                });
+                std::cout << "[BENCH] rows=" << bench_rows << " V=" << vocab << " K=" << bk << " full_us=" << full_us
+                          << " topk_us=" << topk_us << " fused_us=" << fused_us
+                          << " compact_total_us=" << (topk_us + fused_us)
+                          << " speedup=" << (full_us / (topk_us + fused_us)) << "x\n";
+            }
+        }
+        cudaEventDestroy(ev_s);
+        cudaEventDestroy(ev_e);
     }
 }

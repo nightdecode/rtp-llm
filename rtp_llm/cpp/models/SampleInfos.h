@@ -63,9 +63,13 @@ public:
 
     bool return_original_all_probs = false;
     bool skip_logits_probs_restore = false;
+    bool all_probs_point_mass      = false;
 
-    mutable torch::Tensor cum_log_probs;  // shape: [batch_size]
-    mutable torch::Tensor all_probs;      // shape: [batch_size, vocab_size]
+    int64_t force_topk = 0;
+
+    mutable torch::Tensor cum_log_probs;      // shape: [batch_size]
+    mutable torch::Tensor all_probs;          // shape: [batch_size, vocab_size or force_topk]
+    mutable torch::Tensor all_probs_indices;  // optional int32 [batch_size, force_topk]
 
     std::vector<at::Generator> generator;
     torch::Tensor              raw_logprobs_logits;

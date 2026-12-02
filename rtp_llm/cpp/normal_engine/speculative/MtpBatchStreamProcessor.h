@@ -24,6 +24,7 @@ public:
         propose_step_(sp_config.gen_num_per_cycle),
         vocab_size_(model_config.vocab_size),
         is_block_draft_(isBlockDraftType(sp_config.type)),
+        is_dspark_(sp_config.type == SP_TYPE_DSPARK),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
         dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
 
@@ -86,7 +87,8 @@ public:
                            const GptModelOutputs&                      model_output,
                            const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
                            const torch::Tensor&                        draft_token_ids,
-                           const std::shared_ptr<torch::Event>&        draft_tokens_ready = nullptr) const;
+                           const std::shared_ptr<torch::Event>&        draft_tokens_ready          = nullptr,
+                           bool                                        has_draft_to_target_mapping = false) const;
 
     void prepareDecodeDraftModelInput(const StreamGroups& stream_groups,
                                       GptModelInputs&     model_input,
@@ -201,6 +203,7 @@ protected:
     int     propose_step_;
     size_t  vocab_size_                   = 0;
     bool    is_block_draft_                = false;
+    bool    is_dspark_                     = false;
     int32_t dspark_mask_token_id_         = -1;
     bool    dspark_sample_from_anchor_     = true;
 

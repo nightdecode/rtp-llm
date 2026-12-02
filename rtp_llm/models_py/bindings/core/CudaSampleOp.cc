@@ -1,5 +1,6 @@
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/models_py/bindings/core/CommonDefines.h"
+#include "rtp_llm/models_py/bindings/core/SampleTemperature.h"
 
 #include <limits>
 
@@ -12,6 +13,7 @@
 #include "rtp_llm/models_py/bindings/common/kernels/vocab_prune/mapping.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/speculative_sampling/sampling.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/sampling/compact_fp32_topk.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/sampling.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/temperature_host.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/softmax_host.h"
@@ -192,19 +194,28 @@ std::pair<torch::Tensor, torch::Tensor> makeSamplingSeedOffsetTensors(const std:
     auto seed_ptr = seed_h.data_ptr<int64_t>();
     auto off_ptr  = offset_h.data_ptr<int64_t>();
 
-    for (int64_t i = 0; i < batch_size; ++i) {
-        // Undefined generator entries intentionally use PyTorch's default CUDA generator.
-        auto generator      = (i < static_cast<int64_t>(generators.size()) && generators[i].defined()) ?
-                                  std::make_optional(generators[i]) :
-                                  std::nullopt;
-        auto [seed, offset] = get_seed_and_offset(increment, generator);
-        seed_ptr[i]         = static_cast<int64_t>(seed);
-        off_ptr[i]          = static_cast<int64_t>(offset);
-    }
+    get_sampling_seed_offsets(generators, batch_size, increment, seed_ptr, off_ptr);
 
     auto seed_d   = seed_h.to(torch::kCUDA, /*non_blocking=*/use_persistent_buffers).contiguous();
     auto offset_d = offset_h.to(torch::kCUDA, /*non_blocking=*/use_persistent_buffers).contiguous();
     return {seed_d, offset_d};
+}
+
+int64_t samplingCandidateWidth(const GreedyParams& params, bool all_top_k_no_limit, bool any_top_p_one) {
+    if (params.force_topk <= 0 || !compactFp32TopKWidthSupported(params.force_topk)
+        || !params.skip_logits_probs_restore || params.return_original_all_probs || params.cum_log_probs.has_value()
+        || !params.output_all_probs.has_value() || !params.logits.is_cuda() || !params.logits.is_contiguous()
+        || params.logits.scalar_type() != torch::kFloat32) {
+        return 0;
+    }
+    if (params.output_all_probs_indices.has_value()) {
+        RTP_LLM_CHECK_WITH_INFO(params.output_all_probs->size(1) == params.force_topk
+                                    && params.output_all_probs_indices->sizes() == params.output_all_probs->sizes(),
+                                "compact sampling outputs must be [rows, force_topk]");
+    } else if (params.output_all_probs->sizes() != params.logits.sizes() || !all_top_k_no_limit || any_top_p_one) {
+        return 0;
+    }
+    return params.force_topk < params.logits.size(1) ? params.force_topk : 0;
 }
 
 bool hasAdditivePenalty(const std::optional<torch::Tensor>& penalty, int64_t batch_size) {
@@ -330,20 +341,92 @@ void processLogits(const GreedyParams& params,
 
 }  // anonymous namespace
 
-static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const torch::Tensor& samples_t) {
-    const auto batch_size = params.logits.size(0);
-    auto       cur_stream = at::cuda::getCurrentCUDAStream().stream();
+static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
+                                           const torch::Tensor& samples_t,
+                                           bool                 temperature_folded,
+                                           int64_t              force_topk,
+                                           bool                 has_temperature,
+                                           bool                 all_top_k_one,
+                                           bool                 all_top_k_no_limit,
+                                           bool                 all_top_p_one) {
+    at::cuda::CUDAGuard device_guard(params.logits.device());
+    const auto          batch_size = params.logits.size(0);
+    auto                cur_stream = at::cuda::getCurrentCUDAStream().stream();
 
-    // [batch_size, vocab_size] — compute softmax probabilities.
-    // Copy result back to logits to preserve the in-place behavior of the original kernel,
-    // since callers may reuse the logits tensor across iterations.
-    auto probs_t = samplerSoftmaxInplace(params.logits);
+    // All-greedy point-mass fast path: skip softmax + full-vocab onehot write.
+    const bool skip_all_probs_point_mass = all_top_k_one && force_topk == 0 && params.all_probs_point_mass
+                                           && params.skip_logits_probs_restore && !params.cum_log_probs.has_value()
+                                           && !params.return_original_all_probs && params.output_all_probs.has_value();
+    if (skip_all_probs_point_mass) {
+        samples_t.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false), true);
+        return {torch::Tensor(), /*all_probs_point_mass=*/true};
+    }
+
+    const bool scale_temperature = temperature_folded && has_temperature;
+
+    // Fused softmax + top-p + CDF sampling in one single-CTA kernel on compact
+    // K in {512, 1024, 4096} candidates (supports both top_p < 1 and top_p == 1).
+    const bool fuse_target_sampling =
+        compactFp32TopKWidthSupported(force_topk) && all_top_k_no_limit && params.skip_logits_probs_restore
+        && params.output_all_probs_indices.has_value() && params.output_all_probs.has_value()
+        && !params.return_original_all_probs && !params.cum_log_probs.has_value() && !params.all_probs_point_mass
+        && params.logits.is_contiguous() && params.logits.scalar_type() == torch::kFloat32;
+
+    torch::Tensor topk_indices;
+    torch::Tensor probs_t;
+    torch::Tensor fused_candidates;
+    torch::Tensor packed_float_gpu;
+    torch::Tensor inv_temp_gpu;
+    if (force_topk > 0) {
+        if (scale_temperature || fuse_target_sampling) {
+            const int64_t rows_to_pack = scale_temperature && fuse_target_sampling ? 2 : 1;
+            auto          packed_host =
+                torch::empty({rows_to_pack, batch_size},
+                             torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU).pinned_memory(true));
+            float* dst = packed_host.data_ptr<float>();
+            if (fuse_target_sampling) {
+                const float* top_p_src = params.top_p.data_ptr<float>();
+                std::copy(top_p_src, top_p_src + batch_size, dst);
+                if (scale_temperature) {
+                    const float* temp_src = params.temperature.data_ptr<float>();
+                    float*       inv_dst  = dst + batch_size;
+                    for (int64_t i = 0; i < batch_size; ++i) {
+                        inv_dst[i] = sampleTemperatureInvScale(temp_src[i]);
+                    }
+                }
+            } else {
+                const float* temp_src = params.temperature.data_ptr<float>();
+                for (int64_t i = 0; i < batch_size; ++i) {
+                    dst[i] = sampleTemperatureInvScale(temp_src[i]);
+                }
+            }
+            packed_float_gpu = packed_host.to(params.logits.device(), /*non_blocking=*/true);
+            if (scale_temperature) {
+                inv_temp_gpu = packed_float_gpu.select(0, fuse_target_sampling ? 1 : 0);
+            }
+        }
+        torch::Tensor out_indices =
+            params.output_all_probs_indices.has_value() ?
+                params.output_all_probs_indices.value() :
+                torch::empty({batch_size, force_topk},
+                             torch::TensorOptions().dtype(torch::kInt32).device(params.logits.device()));
+        torch::Tensor selected_values =
+            compact_fp32_topk_into_i32(params.logits, out_indices, force_topk, (int64_t)cur_stream);
+        topk_indices     = out_indices;
+        fused_candidates = fuse_target_sampling ? selected_values : torch::Tensor();
+        probs_t          = fuse_target_sampling ?
+                               torch::Tensor() :
+                               (scale_temperature ? torch::softmax(selected_values * inv_temp_gpu.unsqueeze(1), -1) :
+                                                    torch::softmax(selected_values, -1));
+    } else {
+        // [batch_size, vocab_size] — compute softmax probabilities in-place.
+        probs_t = samplerSoftmaxInplace(params.logits);
+    }
+
     auto success = torch::empty({(int64_t)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
 
     constexpr bool deterministic       = true;
     constexpr int  max_sampling_rounds = 32;
-    auto [seed_t, offset_t] =
-        makeSamplingSeedOffsetTensors(params.generator, batch_size, max_sampling_rounds, params.sampling_buffers);
 
     torch::Tensor success_t = success;
     torch::Tensor top_k_t   = params.top_k;
@@ -353,26 +436,32 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
         output_all_probs_t = params.output_all_probs.value();
     }
     if (params.cum_log_probs.has_value() && !output_all_probs_t.defined()) {
-        output_all_probs_t = torch::zeros_like(probs_t);
+        output_all_probs_t = torch::zeros_like(params.logits);
     }
-    const auto output_width = output_all_probs_t.defined() ? output_all_probs_t.size(1) : probs_t.size(1);
-    RTP_LLM_CHECK_WITH_INFO(output_width > 0 && output_width <= probs_t.size(1),
+    const auto output_width = output_all_probs_t.defined() ? output_all_probs_t.size(1) : params.logits.size(1);
+    RTP_LLM_CHECK_WITH_INFO(output_width > 0 && output_width <= params.logits.size(1),
                             "output probability width must be in (0, padded vocab size]");
-    const bool need_full_sampling_probs = output_all_probs_t.defined() && output_width < probs_t.size(1);
-    auto       sampling_probs_t         = need_full_sampling_probs ? torch::zeros_like(probs_t) : output_all_probs_t;
+    const bool need_full_sampling_probs = output_all_probs_t.defined() && output_width < params.logits.size(1)
+                                          && !params.output_all_probs_indices.has_value();
+    auto sampling_probs_t =
+        force_topk > 0 ?
+            (params.output_all_probs_indices.has_value() ? output_all_probs_t : torch::empty_like(probs_t)) :
+        need_full_sampling_probs ? torch::zeros_like(params.logits) :
+                                   output_all_probs_t;
 
-    // top_k/top_p are CPU tensors with int32/float32 dtype
-    auto top_k_ptr = params.top_k.data_ptr<int32_t>();
+    const bool need_renorm_probs = sampling_probs_t.defined() && !params.return_original_all_probs;
+
+    // Philox seed/offset tensors feed only stochastic branches below; all-greedy consumes no entropy.
+    torch::Tensor seed_t;
+    torch::Tensor offset_t;
+    if (!all_top_k_one) {
+        auto seed_offset =
+            makeSamplingSeedOffsetTensors(params.generator, batch_size, max_sampling_rounds, params.sampling_buffers);
+        seed_t   = std::move(seed_offset.first);
+        offset_t = std::move(seed_offset.second);
+    }
+
     auto top_p_ptr = params.top_p.data_ptr<float>();
-
-    std::transform(top_p_ptr, top_p_ptr + batch_size, top_p_ptr, [&](auto t) { return std::abs(t) < 1e-7 ? 1.0 : t; });
-
-    const bool need_renorm_probs  = sampling_probs_t.defined() && !params.return_original_all_probs;
-    const bool all_top_k_one      = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
-    const bool all_top_k_no_limit = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t <= 0; });
-    const bool all_top_p_one =
-        std::all_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return std::abs(t - 1.0f) < 1e-7; });
-
     if (all_top_k_one) {
         torch::Tensor selected_tokens = torch::argmax(probs_t, -1, /*keepdim=*/false);
         samples_t.copy_(selected_tokens, true);
@@ -382,11 +471,32 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
         }
     } else if (all_top_k_no_limit) {
         const bool exact_top_p_one = std::all_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return t == 1.0f; });
-        if (exact_top_p_one) {
-            // The unfiltered case needs no nucleus threshold search. Preserve
-            // the existing per-request Philox reservation above (32), the
-            // logits/probability outputs and every filtered/greedy fallback.
-            sampling_from_probs(probs_t,
+        const bool sample_from_renorm = force_topk > 0 && params.skip_logits_probs_restore
+                                        && params.output_all_probs_indices.has_value() && need_renorm_probs;
+        const bool fused_sample_done = sample_from_renorm && fuse_target_sampling;
+        if (fused_sample_done) {
+            auto top_p_gpu = packed_float_gpu.select(0, 0);
+            rtp_llm::fused_softmax_top_p_sampling(fused_candidates,
+                                                  sampling_probs_t,
+                                                  samples_t,
+                                                  top_p_gpu,
+                                                  /*top_p_val=*/1.0,
+                                                  inv_temp_gpu.defined() ? std::optional<torch::Tensor>(inv_temp_gpu) :
+                                                                           std::nullopt,
+                                                  /*logit_scale_val=*/1.0,
+                                                  seed_t,
+                                                  0,
+                                                  offset_t,
+                                                  0,
+                                                  success_t,
+                                                  (int64_t)cur_stream);
+        } else if (sample_from_renorm && !all_top_p_one) {
+            top_p_renorm_probs(probs_t, sampling_probs_t, top_p_t, 1.0, (int64_t)cur_stream);
+        }
+        if (fused_sample_done) {
+            // Softmax, top-p renorm, and CDF draw already ran in one kernel.
+        } else if (exact_top_p_one || sample_from_renorm) {
+            sampling_from_probs(sample_from_renorm && !all_top_p_one ? sampling_probs_t : probs_t,
                                 samples_t,
                                 success_t,
                                 std::nullopt,
@@ -410,21 +520,29 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
                                       0,
                                       (int64_t)cur_stream);
         }
-        if (need_renorm_probs) {
+        if (need_renorm_probs && !fused_sample_done) {
             if (exact_top_p_one) {
-                // Softmax probabilities are nonnegative and have positive row
-                // sums. Renormalize explicitly; returning the original softmax
-                // would change the distribution consumed by rejection sampling.
                 torch::div_out(sampling_probs_t, probs_t, probs_t.sum(-1, /*keepdim=*/true));
-            } else {
+            } else if (!sample_from_renorm) {
                 top_p_renorm_probs(probs_t, sampling_probs_t, top_p_t, 1.0, (int64_t)cur_stream);
             }
         }
     } else {
-        // top_k<=0 means "no limit" in RTP config. The combined FlashInfer
-        // kernel takes a top_k array, so normalize mixed batches after the
-        // pure top-p route has been selected.
-        std::transform(top_k_ptr, top_k_ptr + batch_size, top_k_ptr, [](auto t) { return t <= 0 ? 1 << 30 : t; });
+        // top_k <= 0 means "no limit" in RTP config. Copy into a local CPU tensor
+        // before normalizing so callers' buffers remain untouched.
+        auto           top_k_norm = torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        const int32_t* src_k      = params.top_k.data_ptr<int32_t>();
+        int32_t*       dst_k      = top_k_norm.data_ptr<int32_t>();
+        for (int64_t i = 0; i < batch_size; ++i) {
+            const int32_t k = src_k[i];
+            if (force_topk > 0) {
+                dst_k[i] =
+                    k <= 0 ? static_cast<int32_t>(force_topk) : std::min<int32_t>(k, static_cast<int32_t>(force_topk));
+            } else {
+                dst_k[i] = k <= 0 ? (1 << 30) : k;
+            }
+        }
+        top_k_t = top_k_norm;
         if (all_top_p_one) {
             top_k_sampling_from_probs(probs_t,
                                       samples_t,
@@ -468,6 +586,15 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
     if (params.return_original_all_probs && sampling_probs_t.defined()) {
         sampling_probs_t.copy_(probs_t);
     }
+    if (force_topk > 0) {
+        if (!params.output_all_probs_indices.has_value()) {
+            output_all_probs_t.zero_().scatter_(1, topk_indices.to(torch::kLong), sampling_probs_t);
+            sampling_probs_t = output_all_probs_t;
+        }
+        auto sampled_indices = samples_t.to(torch::kLong).unsqueeze(1);
+        auto mapped_tokens   = topk_indices.gather(1, sampled_indices).squeeze(1);
+        samples_t.copy_(mapped_tokens, true);
+    }
     if (need_full_sampling_probs) {
         output_all_probs_t.copy_(sampling_probs_t.slice(1, 0, output_width));
     }
@@ -478,7 +605,7 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
         cum_log_probs_t.add_(token_probs_t.log().to(cum_log_probs_t.device()));
     }
 
-    return {success};
+    return {success, /*all_probs_point_mass=*/false};
 }
 
 GreedyOutput sampleGreedy(const GreedyParams& params) {
@@ -497,9 +624,39 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
                                    || std::any_of(params.do_sample.value().data_ptr<bool>(),
                                                   params.do_sample.value().data_ptr<bool>() + batch_size,
                                                   [&](auto t) { return t; });
-    auto       top_k_ptr         = params.top_k.data_ptr<int32_t>();
-    const bool argmax_only       = std::all_of(top_k_ptr, top_k_ptr + batch_size, [&](auto t) { return t == 1; })
-                             && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value();
+    bool has_repetition_penalty = false;
+    if (need_do_sample && params.repetition_penalty.has_value()) {
+        const auto& rep  = params.repetition_penalty.value();
+        const auto& pres = params.presence_penalty.value();
+        const auto& freq = params.frequency_penalty.value();
+        has_repetition_penalty =
+            std::any_of(rep.data_ptr<float>(), rep.data_ptr<float>() + batch_size, [](auto t) { return t != 1.0f; })
+            || std::any_of(pres.data_ptr<float>(), pres.data_ptr<float>() + batch_size, [](auto t) { return t != 0.0f; })
+            || std::any_of(freq.data_ptr<float>(), freq.data_ptr<float>() + batch_size, [](auto t) { return t != 0.0f; });
+    }
+    const auto decoder_batch_size = params.sequence_lengths.size(0);
+    const bool has_ngram =
+        need_do_sample && decoder_batch_size > 0 && params.no_repeat_ngram_size.has_value()
+        && std::any_of(params.no_repeat_ngram_size->data_ptr<int32_t>(),
+                       params.no_repeat_ngram_size->data_ptr<int32_t>() + decoder_batch_size,
+                       [](auto s) { return s != 0; });
+    const float* temp_ptr        = params.temperature.data_ptr<float>();
+    const bool   has_temperature = std::any_of(temp_ptr, temp_ptr + batch_size, [](auto t) { return t != 1.0f; });
+    const bool   all_nonneg_temp = std::all_of(temp_ptr, temp_ptr + batch_size, [](auto t) { return t >= 0.0f; });
+
+    auto top_k_ptr = params.top_k.data_ptr<int32_t>();
+    auto top_p_ptr = params.top_p.data_ptr<float>();
+    std::transform(top_p_ptr, top_p_ptr + batch_size, top_p_ptr, [](auto t) { return std::abs(t) < 1e-7f ? 1.0f : t; });
+    const bool all_top_k_one      = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
+    const bool all_top_k_no_limit = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t <= 0; });
+    const bool all_top_p_one =
+        std::all_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return std::abs(t - 1.0f) < 1e-7f; });
+    const bool any_top_p_one =
+        std::any_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return std::abs(t - 1.0f) < 1e-7f; });
+    const bool argmax_only = all_top_k_one && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value();
+
+    const int64_t force_topk = samplingCandidateWidth(params, all_top_k_no_limit, any_top_p_one);
+    bool          temperature_folded = false;
     if (need_do_sample) {
         torch::Tensor selected_logits;
         torch::Tensor mask_tensor;
@@ -511,12 +668,19 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
         // The argmax path reads only the row maximum. Scaling by a positive
         // 1 / (temperature + 1e-6) keeps it unless an additive presence or
         // frequency penalty is applied after the scaling.
-        const auto* temperature   = params.temperature.data_ptr<float>();
-        const bool  scale_neutral = argmax_only
-                                   && std::all_of(temperature, temperature + batch_size, [](auto t) { return t >= 0.0f; })
-                                   && !hasAdditivePenalty(params.presence_penalty, batch_size)
+        const bool scale_neutral = argmax_only && all_nonneg_temp && !hasAdditivePenalty(params.presence_penalty, batch_size)
                                    && !hasAdditivePenalty(params.frequency_penalty, batch_size);
-        processLogits(params, device_tokens, transposed_tokens, /*apply_temperature=*/!scale_neutral);
+        temperature_folded =
+            all_nonneg_temp
+            && greedyTemperatureFoldedForRequest(batch_size,
+                                                 temp_ptr,
+                                                 static_cast<int>(force_topk),
+                                                 has_not_do_sample,
+                                                 params.cum_log_probs.has_value(),
+                                                 params.return_original_all_probs,
+                                                 has_repetition_penalty || has_ngram);
+        processLogits(
+            params, device_tokens, transposed_tokens, /*apply_temperature=*/!scale_neutral && !temperature_folded);
         if (has_not_do_sample) {
             params.logits.masked_scatter_(mask_tensor, selected_logits);
         }
@@ -526,12 +690,17 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     auto         samples_t = transposed_tokens.defined() ? transposed_tokens.select(0, transposed_tokens.size(0) - 1) :
                                                            device_tokens.select(1, device_tokens.size(1) - 1).contiguous();
     GreedyOutput output;
-    // fast path for topk = 1
-    // TODO: Support output_all_probs and cum_log_probs in this fast path.
     if (argmax_only) {
         samples_t.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false), true);
     } else {
-        output = flashinferSampleGreedy(params, samples_t);
+        output = flashinferSampleGreedy(params,
+                                        samples_t,
+                                        temperature_folded,
+                                        force_topk,
+                                        has_temperature,
+                                        all_top_k_one,
+                                        all_top_k_no_limit,
+                                        all_top_p_one);
     }
 
     // Sampling only changes the output column; every history prefix stays in place.
@@ -542,8 +711,9 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
 
 torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
     RTP_LLM_CHECK_WITH_INFO(probabilities.defined() && probabilities.is_cuda() && probabilities.dim() == 2
-                                && probabilities.scalar_type() == torch::kFloat32 && probabilities.is_contiguous(),
-                            "probability sampling expects contiguous CUDA FP32 [batch,vocab] probabilities");
+                                && probabilities.scalar_type() == torch::kFloat32 && probabilities.stride(1) == 1
+                                && probabilities.stride(0) >= probabilities.size(1),
+                            "probability sampling expects row-major CUDA FP32 [batch,vocab] probabilities");
     const auto          batch_size = probabilities.size(0);
     at::cuda::CUDAGuard device_guard(probabilities.device());
     auto [seed, offset] = get_seed_and_offset(/*increment_size=*/4);

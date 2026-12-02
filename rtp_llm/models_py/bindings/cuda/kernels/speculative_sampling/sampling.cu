@@ -544,7 +544,7 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
         accept_target_probs[row] = 0.0f;
         accept_draft_probs[row]  = draft_candidate_ids || sampled_id < 0 || sampled_id >= draft_prob_width ?
                                        0.0f :
-                                       draft_probs[row * draft_prob_width + sampled_id];
+                                       draft_probs[static_cast<size_t>(row) * draft_prob_width + sampled_id];
     }
     if (compact) {
         for (int i = threadIdx.x; i < table_size; i += blockDim.x) {
@@ -598,7 +598,7 @@ __global__ void remap_draft_topk_kernel(const int32_t* __restrict__ draft_candid
                 slot = (slot + 1) & table_mask;
             }
         } else if (id >= 0 && id < draft_prob_width) {
-            value = draft_probs[row * draft_prob_width + id];
+            value = draft_probs[static_cast<size_t>(row) * draft_prob_width + id];
         }
         aligned_p[i] = value;
         if (id == sampled_id) {

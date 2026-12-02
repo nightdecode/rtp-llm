@@ -268,6 +268,15 @@ cc_library(
 )
 
 cc_library(
+    name = "sample_temperature",
+    hdrs = [
+        "SampleTemperature.h",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "exec_ctx_ops",
     srcs = [
         "CudaOps.cc",
@@ -278,6 +287,7 @@ cc_library(
         ":exec_ops_hdr",
         ":device_data",
         ":op_data",
+        ":sample_temperature",
         ":type_convert",
         ":types_hdr",
         ":common_defines",
@@ -331,6 +341,7 @@ cc_library(
     deps = [
         ":common_defines",
         ":op_data",
+        ":sample_temperature",
         "//rtp_llm/cpp/utils:debug_utils",
         "//rtp_llm/models_py/bindings/common/kernels:kernels_sampling",
         "//rtp_llm/models_py/bindings/common/kernels:vocab_prune_kernels",
@@ -366,6 +377,7 @@ cc_library(
     deps = [
         ":common_defines",
         ":op_data",
+        ":sample_temperature",
     ] + torch_deps(),
     copts = copts(),
     target_compatible_with = select({

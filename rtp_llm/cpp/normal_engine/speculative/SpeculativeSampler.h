@@ -59,6 +59,15 @@ struct SpeculativeSamplingParams {
 // Works on CPU as well as CUDA/ROCm so filtering semantics have a small oracle test.
 torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const GenerateConfig& config);
 
+// Compact candidate width for DSpARK target verify sampling (0 = disabled;
+// supported values: 512, 1024, 4096). Reads RTP_LLM_DSPARK_FORCE_TOPK (or
+// fallback DSV4_PPU_COMPACT_TOPK); defaults to 0 until validated.
+int dsparkForceTopK();
+
+// Returns true when streams in a DSpARK batch mix distinct sampling modes
+// (greedy vs stochastic or heterogeneous explicit top_k / top_p settings).
+bool dsparkHasMixedSamplingParams(const std::list<GenerateStreamPtr>& streams);
+
 class SpeculativeSampler {
 public:
     SpeculativeSampler(torch::Tensor d2t_map, size_t propose_step): d2t_map_(d2t_map), propose_step_(propose_step) {}

@@ -342,10 +342,21 @@ struct GreedyParams {
     // afterwards): sampleGreedy may skip restoring softmax probabilities into
     // logits. Default false keeps the legacy "logits become probs" contract.
     bool skip_logits_probs_restore = false;
+
+    // Caller accepts a point-mass representation (one-hot at token_ids) instead
+    // of a materialized dense all_probs buffer for all-greedy rows.
+    bool all_probs_point_mass = false;
+
+    // Compact candidate width (0 = disabled; 512/1024/4096 = exact compact top-K).
+    int64_t force_topk = 0;
+
+    // Optional int32 [batch_size, force_topk] output buffer for compact candidate IDs.
+    std::optional<torch::Tensor> output_all_probs_indices;
 };
 
 struct GreedyOutput {
     torch::Tensor success;
+    bool          all_probs_point_mass = false;
 };
 
 struct BeamSearchParams {

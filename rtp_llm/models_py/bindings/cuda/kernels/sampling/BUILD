@@ -5,8 +5,12 @@ package(default_visibility = ["//rtp_llm:__subpackages__"])
 
 cc_library(
     name = "sampling",
-    srcs = ["api.cu"],
+    srcs = [
+        "api.cu",
+        "compact_fp32_topk.cu",
+    ],
     hdrs = [
+        "compact_fp32_topk.h",
         "sampling.h",
         "flashinfer/air_top_p.cuh",
         "flashinfer/allocator.h",

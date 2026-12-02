@@ -1422,7 +1422,8 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
                                                 const GptModelOutputs&                      model_output,
                                                 const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
                                                 const torch::Tensor&                        draft_token_ids,
-                                                const std::shared_ptr<torch::Event>&        draft_tokens_ready) const {
+                                                const std::shared_ptr<torch::Event>&        draft_tokens_ready,
+                                                bool has_draft_to_target_mapping) const {
     RTP_LLM_PROFILE_SCOPE("mtp_batch_stream_processor.gather_spec_sampler_input");
     RTP_LLM_CHECK(!stream_groups.empty());
     auto               all_streams      = stream_groups.allStreams();
@@ -1482,12 +1483,35 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
                             vocab_size_);
     sampler_inputs.vocab_size = vocab_size_;
     if (return_all_probs != ReturnAllProbsMode::NONE) {
-        // Every element of all_probs is overwritten by the sampler's renorm or
-        // probability copy before rejection sampling reads it.
-        sampler_inputs.all_probs = torch::empty({(int64_t)total_batch_size, (int64_t)vocab_size_},
-                                                torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
-        if (return_all_probs == ReturnAllProbsMode::ORIGINAL) {
-            sampler_inputs.return_original_all_probs = true;
+        const auto*   top_k_ptr      = sampler_inputs.top_k.data_ptr<int32_t>();
+        const bool    all_top_k_one  = std::all_of(top_k_ptr, top_k_ptr + total_batch_size, [](auto k) { return k == 1; });
+        const bool    has_explicit_k = std::any_of(top_k_ptr, top_k_ptr + total_batch_size, [](auto k) { return k > 0; });
+        const bool    mixed_sampling = is_dspark_ && speculative::dsparkHasMixedSamplingParams(all_streams);
+        const int64_t force_topk     = is_dspark_ ? speculative::dsparkForceTopK() : 0;
+        const bool    can_use_compact =
+            is_dspark_ && return_all_probs == ReturnAllProbsMode::DEFAULT && !has_draft_to_target_mapping
+            && !sampler_inputs.cum_log_probs.defined() && !all_top_k_one && force_topk > 0
+            && force_topk < static_cast<int64_t>(vocab_size_) && (!has_explicit_k || mixed_sampling);
+#if USING_CUDA
+        if (can_use_compact) {
+            sampler_inputs.force_topk = force_topk;
+            sampler_inputs.all_probs  = torch::empty({(int64_t)total_batch_size, force_topk},
+                                                    torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+            sampler_inputs.all_probs_indices =
+                torch::empty({(int64_t)total_batch_size, force_topk},
+                             torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        } else
+#endif
+        {
+            // Every element of all_probs is overwritten by the sampler's renorm or
+            // probability copy before rejection sampling reads it.
+            sampler_inputs.all_probs = torch::empty({(int64_t)total_batch_size, (int64_t)vocab_size_},
+                                                    torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+            if (return_all_probs == ReturnAllProbsMode::ORIGINAL) {
+                sampler_inputs.return_original_all_probs = true;
+            } else if (all_top_k_one && !sampler_inputs.cum_log_probs.defined()) {
+                sampler_inputs.all_probs_point_mass = true;
+            }
         }
     }
 

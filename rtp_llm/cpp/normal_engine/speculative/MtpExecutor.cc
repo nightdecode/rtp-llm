@@ -1936,7 +1936,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                     model_output,
                     *spec_logits_result,
                     draft_sampler_output.token_ids,
-                    is_block_draft_ ? dspark_draft_tokens_ready_event : nullptr);
+                    is_block_draft_ ? dspark_draft_tokens_ready_event : nullptr,
+                    d2t_map_.defined());
                 if (!sampler_input_status.ok()) {
                     return sampler_input_status.status();
                 }
@@ -1944,8 +1945,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
                 sampler_output = std::move(sampler_->forward(sampler_input));
                 if (sampler_output.all_probs.defined()) {
-                    sampler_output.all_probs = sampler_output.all_probs.reshape(
-                        {(int64_t)batch_size, (int64_t)(propose_step_ + 1), (int64_t)vocab_size_});
+                    const int64_t prob_width = sampler_output.all_probs.size(-1);
+                    sampler_output.all_probs =
+                        sampler_output.all_probs.reshape({(int64_t)batch_size, (int64_t)(propose_step_ + 1), prob_width});
+                    if (sampler_output.all_probs_indices.defined()) {
+                        sampler_output.all_probs_indices =
+                            sampler_output.all_probs_indices.reshape(sampler_output.all_probs.sizes());
+                    }
                 } else {
                     // Every row is greedy (see the ReturnAllProbs selection above):
                     // the rejection kernel indexes a dense target buffer but only
