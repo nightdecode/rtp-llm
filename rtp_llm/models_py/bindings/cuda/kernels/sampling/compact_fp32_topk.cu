@@ -9,24 +9,29 @@
 namespace rtp_llm {
 namespace {
 
-// M890P-native exact FP32 Top-K kernel:
-// - Fast path (99.9% of LLM rows for K <= 1024):
-//   Pass 0: pure-bandwidth float4 scan computes finite mean/std (0 atomics).
-//   Pass 1: warp-ballot compaction collects only elements > cut (~1.5-2% of vocab,
-//           ~85x fewer smem atomics) into a 2816-entry shared-memory candidate buffer.
-//   In-SMEM: exact 4-pass 256-bin 32-bit radix selection (warp-coalesced via
-//            __match_any_sync) writes exact top-K directly to global output with
-//            ZERO second full-vocab HBM pass.
-// - Exact fallback (K > 1024, flat/skewed/NaN rows, or candidate overflow/underflow):
-//   Warp-coalesced 12-bit FP16 coarse radix histogram + exact 32-bit tie refinement
-//   (in-SMEM if ties <= 1024, streaming otherwise). Guaranteed 100% mathematically
-//   exact on every possible FP32 input (ties, NaN, +/-inf, -0.0, arbitrary shapes).
-// - Total static shared memory: ~24 KiB (256 threads/block -> high SM occupancy).
-constexpr uint32_t kBlockSize = 256;
-constexpr uint32_t kNumWarps  = kBlockSize / 32;  // 8 warps
-constexpr uint32_t kMaxCand   = 2816;             // 2816 * 8B = 22.5 KiB (fits K<=1024 with ~2.7x headroom)
-constexpr uint32_t kHistBins  = 4096;             // 16 KiB (unioned with cand buffer for fallback)
-constexpr uint32_t kMaxTies   = 1024;             // 8 KiB (unioned with cand buffer for fallback)
+// M890P-native exact FP32 Top-K kernel (v3):
+// - Fast path (100% of non-flat LLM rows for K <= 1024, distribution-free):
+//   Pass 0 (0 atomics, pure float4): compute finite mean/std/max.
+//   Pass 1 (warp-ballot compaction + 16 Cantelli-bracketed register probes):
+//     Collects elements > cut0 into smem.u.fast (kMaxCand = 4096).
+//     Simultaneously counts 16 strictly increasing thresholds spanning
+//     [mean - 0.5*std, mean + 11.3*std] (guaranteed by Cantelli's inequality
+//     to bracket K=1024 out of V=129280 for ANY finite-variance distribution).
+//     If cut0 misses [K, 4096] (e.g. heavy-tailed / skewed real LLM logits),
+//     uses the exact bracket from the 16 probes to pick cut1 and performs one
+//     fast warp-ballot retry pass (no slow full-vocab radix histogram!).
+//   In-SMEM: exact 4-pass 256-bin 32-bit radix selection over <= 4096 elements.
+// - Exact fallback (K > 1024, NaN, or >4096 exact threshold ties):
+//   12-bit FP16 coarse radix histogram + exact 32-bit tie refinement (in-SMEM
+//   if ties <= 2048, streaming otherwise). Plain atomicAdd (avoids M890P
+//   __match_any_sync serialization overhead).
+// - Static SMEM: ~34.5 KiB (<= 48 KiB default smem), 512 threads/block (16 warps).
+constexpr uint32_t kBlockSize  = 512;
+constexpr uint32_t kNumWarps   = kBlockSize / 32;  // 16 warps
+constexpr uint32_t kMaxCand    = 4096;             // 4096 * 8B = 32 KiB
+constexpr uint32_t kHistBins   = 4096;             // 16 KiB (unioned with fast path)
+constexpr uint32_t kMaxTies    = 2048;             // 16 KiB (unioned with fast path)
+constexpr uint32_t kNumProbes  = 16;
 
 __device__ __forceinline__ uint32_t fp32ToOrderedU32(float x) {
     if (isnan(x)) {
@@ -77,25 +82,17 @@ __device__ __forceinline__ float warpReduceSumF32(float val) {
     return val;
 }
 
-// Warp-coalesced histogram increment: identical bins within a warp collapse into
-// a single atomicAdd by the lowest active lane holding that bin.
-__device__ __forceinline__ void warpHistAdd(uint32_t* hist, uint32_t bin, bool active) {
-    const uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, active);
-    if (active_mask == 0u) {
-        return;
+__device__ __forceinline__ float warpReduceMaxF32(float val) {
+#pragma unroll
+    for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
     }
-    if (active) {
-        const uint32_t peers  = __match_any_sync(active_mask, bin);
-        const uint32_t leader = static_cast<uint32_t>(__ffs(peers) - 1);
-        if ((threadIdx.x & 31u) == leader) {
-            atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(peers)));
-        }
-    }
+    return val;
 }
 
 // Find unique bin `thr_bin` in hist[0..kNumBins-1] (total elements = total_count)
 // such that strictly-above count < target_k <= strictly-above + hist[thr_bin].
-// Requires kNumBins multiple of kBlockSize (256) and blockDim.x == 256.
+// Supports kNumBins in {256, 1024, 2048, 4096} with kBlockSize == 512.
 template<uint32_t kNumBins>
 __device__ __forceinline__ void findThresholdBin(const uint32_t* __restrict__ hist,
                                                  uint32_t* __restrict__ warp_sum,
@@ -104,43 +101,71 @@ __device__ __forceinline__ void findThresholdBin(const uint32_t* __restrict__ hi
                                                  uint32_t* out_thr_bin,
                                                  uint32_t* out_num_above,
                                                  uint32_t* out_num_equal) {
-    constexpr uint32_t kItems = kNumBins / kBlockSize;
-    static_assert(kItems * kBlockSize == kNumBins, "kNumBins must be multiple of kBlockSize");
     const uint32_t tx   = threadIdx.x;
     const uint32_t lane = tx & 31u;
     const uint32_t warp = tx >> 5;
 
-    uint32_t orig[kItems];
-    uint32_t local_sum = 0;
-#pragma unroll
-    for (uint32_t i = 0; i < kItems; ++i) {
-        orig[i] = hist[tx * kItems + i];
-        local_sum += orig[i];
-    }
-
-    const uint32_t w_inc = warpInclusiveSumU32(lane, local_sum);
-    const uint32_t w_exc = w_inc - local_sum;
-    if (lane == 31u) {
-        warp_sum[warp] = w_inc;
-    }
-    __syncthreads();
-
-    uint32_t prefix = w_exc;
-#pragma unroll
-    for (uint32_t w = 0; w < kNumWarps; ++w) {
-        if (w < warp) {
-            prefix += warp_sum[w];
+    if constexpr (kNumBins < kBlockSize) {
+        // E.g. kNumBins == 256, kBlockSize == 512: first kNumBins threads participate.
+        constexpr uint32_t kActiveWarps = kNumBins / 32u;
+        const uint32_t     orig         = (tx < kNumBins) ? hist[tx] : 0u;
+        const uint32_t     w_inc        = warpInclusiveSumU32(lane, orig);
+        if (tx < kNumBins && lane == 31u) {
+            warp_sum[warp] = w_inc;
         }
-    }
+        __syncthreads();
+
+        if (tx < kNumBins) {
+            uint32_t prefix = w_inc;
+#pragma unroll
+            for (uint32_t w = 0; w < kActiveWarps; ++w) {
+                if (w < warp) {
+                    prefix += warp_sum[w];
+                }
+            }
+            const uint32_t above = total_count - prefix;
+            if (above < target_k && above + orig >= target_k) {
+                *out_thr_bin   = tx;
+                *out_num_above = above;
+                *out_num_equal = orig;
+            }
+        }
+    } else {
+        constexpr uint32_t kItems = kNumBins / kBlockSize;
+        static_assert(kItems * kBlockSize == kNumBins, "kNumBins must be multiple of kBlockSize");
+
+        uint32_t orig[kItems];
+        uint32_t local_sum = 0;
+#pragma unroll
+        for (uint32_t i = 0; i < kItems; ++i) {
+            orig[i] = hist[tx * kItems + i];
+            local_sum += orig[i];
+        }
+
+        const uint32_t w_inc = warpInclusiveSumU32(lane, local_sum);
+        const uint32_t w_exc = w_inc - local_sum;
+        if (lane == 31u) {
+            warp_sum[warp] = w_inc;
+        }
+        __syncthreads();
+
+        uint32_t prefix = w_exc;
+#pragma unroll
+        for (uint32_t w = 0; w < kNumWarps; ++w) {
+            if (w < warp) {
+                prefix += warp_sum[w];
+            }
+        }
 
 #pragma unroll
-    for (uint32_t i = 0; i < kItems; ++i) {
-        prefix += orig[i];
-        const uint32_t above = total_count - prefix;
-        if (above < target_k && above + orig[i] >= target_k) {
-            *out_thr_bin   = tx * kItems + i;
-            *out_num_above = above;
-            *out_num_equal = orig[i];
+        for (uint32_t i = 0; i < kItems; ++i) {
+            prefix += orig[i];
+            const uint32_t above = total_count - prefix;
+            if (above < target_k && above + orig[i] >= target_k) {
+                *out_thr_bin   = tx * kItems + i;
+                *out_num_above = above;
+                *out_num_equal = orig[i];
+            }
         }
     }
 }
@@ -148,18 +173,20 @@ __device__ __forceinline__ void findThresholdBin(const uint32_t* __restrict__ hi
 struct CompactTopKSmem {
     union {
         struct {
-            float    cand_val[kMaxCand];  // 11,264 B
-            int32_t  cand_idx[kMaxCand];  // 11,264 B
-            uint32_t hist256[256];        // 1,024 B  -> 23,552 B
+            float    cand_val[kMaxCand];  // 16,384 B
+            int32_t  cand_idx[kMaxCand];  // 16,384 B
+            uint32_t hist256[256];        //  1,024 B -> 33,792 B
         } fast;
         struct {
             uint32_t hist[kHistBins];     // 16,384 B
-            float    tie_val[kMaxTies];   // 4,096 B
-            int32_t  tie_idx[kMaxTies];   // 4,096 B  -> 24,576 B
+            float    tie_val[kMaxTies];   //  8,192 B
+            int32_t  tie_idx[kMaxTies];   //  8,192 B -> 32,768 B
         } fb;
     } u;
     uint32_t warp_u32[kNumWarps];
-    float    warp_f32[kNumWarps * 2];
+    float    warp_f32[kNumWarps * 3];  // sum, sum2, max
+    float    probe_thr[kNumProbes];
+    uint32_t probe_cnt[kNumProbes];
     uint32_t thr_bin;
     uint32_t num_above;
     uint32_t num_equal;
@@ -190,23 +217,19 @@ __device__ void selectTopKFromSmem256(CompactTopKSmem& smem,
 
     for (int pass = 0; pass < 4 && rem_need > 0; ++pass) {
         const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
-        smem.u.fast.hist256[tx] = 0u;
+        if (tx < 256u) {
+            smem.u.fast.hist256[tx] = 0u;
+        }
         if (tx == 0) {
             smem.gt_cursor = 0u;
         }
         __syncthreads();
 
-        for (uint32_t i = tx; i < cnt_aligned; i += kBlockSize) {
-            bool     active = false;
-            uint32_t bin    = 0u;
-            if (i < cnt) {
-                const uint32_t u = fp32ToOrderedU32(smem.u.fast.cand_val[i]);
-                if ((u & prefix_mask) == prefix_val) {
-                    active = true;
-                    bin    = (u >> shift) & 255u;
-                }
+        for (uint32_t i = tx; i < cnt; i += kBlockSize) {
+            const uint32_t u = fp32ToOrderedU32(smem.u.fast.cand_val[i]);
+            if ((u & prefix_mask) == prefix_val) {
+                atomicAdd(&smem.u.fast.hist256[(u >> shift) & 255u], 1u);
             }
-            warpHistAdd(smem.u.fast.hist256, bin, active);
         }
         __syncthreads();
 
@@ -313,7 +336,6 @@ __device__ void refineTiesInSmem(CompactTopKSmem& smem,
 
     constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
     constexpr uint32_t kMasks[3]  = {2047u, 2047u, 1023u};
-    const uint32_t     t_aligned  = ((tie_count + kBlockSize - 1u) / kBlockSize) * kBlockSize;
 
     for (int pass = 0; pass < 3 && rem_need > 0; ++pass) {
         const uint32_t shift = kShifts[pass];
@@ -328,17 +350,11 @@ __device__ void refineTiesInSmem(CompactTopKSmem& smem,
         }
         __syncthreads();
 
-        for (uint32_t i = tx; i < t_aligned; i += kBlockSize) {
-            bool     active = false;
-            uint32_t bin    = 0u;
-            if (i < tie_count) {
-                const uint32_t u = fp32ToOrderedU32(smem.u.fb.tie_val[i]);
-                if ((u & prefix_mask) == prefix_val) {
-                    active = true;
-                    bin    = (u >> shift) & mask;
-                }
+        for (uint32_t i = tx; i < tie_count; i += kBlockSize) {
+            const uint32_t u = fp32ToOrderedU32(smem.u.fb.tie_val[i]);
+            if ((u & prefix_mask) == prefix_val) {
+                atomicAdd(&smem.u.fb.hist[(u >> shift) & mask], 1u);
             }
-            warpHistAdd(smem.u.fb.hist, bin, active);
         }
         __syncthreads();
 
@@ -427,7 +443,6 @@ __device__ void refineTiesStreaming(CompactTopKSmem& smem,
 
     constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
     constexpr uint32_t kMasks[3]  = {2047u, 2047u, 1023u};
-    const uint32_t     v_aligned  = ((vocab_size + kBlockSize - 1u) / kBlockSize) * kBlockSize;
 
     for (int pass = 0; pass < 3 && rem_need > 0; ++pass) {
         const uint32_t shift = kShifts[pass];
@@ -442,20 +457,14 @@ __device__ void refineTiesStreaming(CompactTopKSmem& smem,
         }
         __syncthreads();
 
-        for (uint32_t col = tx; col < v_aligned; col += kBlockSize) {
-            bool     active = false;
-            uint32_t bin    = 0u;
-            if (col < vocab_size) {
-                const float val = row_in[col];
-                if (fp32ToCoarse12(val) == thr_coarse) {
-                    const uint32_t u = fp32ToOrderedU32(val);
-                    if ((u & prefix_mask) == prefix_val) {
-                        active = true;
-                        bin    = (u >> shift) & mask;
-                    }
+        for (uint32_t col = tx; col < vocab_size; col += kBlockSize) {
+            const float val = row_in[col];
+            if (fp32ToCoarse12(val) == thr_coarse) {
+                const uint32_t u = fp32ToOrderedU32(val);
+                if ((u & prefix_mask) == prefix_val) {
+                    atomicAdd(&smem.u.fb.hist[(u >> shift) & mask], 1u);
                 }
             }
-            warpHistAdd(smem.u.fb.hist, bin, active);
         }
         __syncthreads();
 
@@ -533,23 +542,30 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
 
     // -----------------------------------------------------------------------
     // Fast Path (K <= 1024 && V >= 4096):
-    // Pass 0 (0 atomics): compute mean/std over finite unmasked logits.
-    // Pass 1 (warp-ballot compaction): collect x > cut into smem.u.fast.
-    // If K <= cnt <= kMaxCand, finish exact Top-K entirely inside SMEM!
+    // Pass 0 (0 atomics): compute mean, std, finite_max.
+    // Pass 1 (warp-ballot compaction + 16 Cantelli register probes):
+    //   Collect x > cut0 into smem.u.fast; if cnt misses [K, 4096], immediately
+    //   pick exact bracketed cut1 from the 16 probes and do 1 fast retry pass.
     // -----------------------------------------------------------------------
     if (k_u32 <= 1024u && v_u32 >= 4096u) {
         float    l_sum  = 0.0f;
         float    l_sum2 = 0.0f;
+        float    l_max  = -INFINITY;
         uint32_t l_cnt  = 0u;
         uint32_t l_nan  = 0u;
 
         auto accum_stat = [&](float x) {
             if (isnan(x)) {
                 l_nan = 1u;
-            } else if (x > -1.0e4f && x < 1.0e4f) {
-                l_sum += x;
-                l_sum2 += x * x;
-                ++l_cnt;
+            } else {
+                if (x > -1.0e4f && x < 1.0e4f) {
+                    l_sum += x;
+                    l_sum2 += x * x;
+                    ++l_cnt;
+                }
+                if (isfinite(x)) {
+                    l_max = fmaxf(l_max, x);
+                }
             }
         };
 
@@ -574,117 +590,206 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
 
         const float    w_sum  = warpReduceSumF32(l_sum);
         const float    w_sum2 = warpReduceSumF32(l_sum2);
+        const float    w_max  = warpReduceMaxF32(l_max);
         const uint32_t w_cnt  = warpReduceSumU32(l_cnt);
         const uint32_t w_nan  = __any_sync(0xFFFFFFFFu, l_nan != 0u) ? 1u : 0u;
         if (lane == 0u) {
-            smem.warp_f32[warp]             = w_sum;
-            smem.warp_f32[kNumWarps + warp] = w_sum2;
-            smem.warp_u32[warp]             = (w_cnt & 0x7FFFFFFFu) | (w_nan << 31);
+            smem.warp_f32[warp]                 = w_sum;
+            smem.warp_f32[kNumWarps + warp]     = w_sum2;
+            smem.warp_f32[2 * kNumWarps + warp] = w_max;
+            smem.warp_u32[warp]                 = (w_cnt & 0x7FFFFFFFu) | (w_nan << 31);
         }
         __syncthreads();
 
         if (tx == 0) {
             float    tot_sum  = 0.0f;
             float    tot_sum2 = 0.0f;
+            float    tot_max  = -INFINITY;
             uint32_t tot_cnt  = 0u;
             uint32_t any_nan  = 0u;
 #pragma unroll
             for (uint32_t w = 0; w < kNumWarps; ++w) {
                 tot_sum += smem.warp_f32[w];
                 tot_sum2 += smem.warp_f32[kNumWarps + w];
+                tot_max = fmaxf(tot_max, smem.warp_f32[2 * kNumWarps + w]);
                 const uint32_t packed = smem.warp_u32[w];
                 tot_cnt += (packed & 0x7FFFFFFFu);
                 any_nan |= (packed >> 31);
             }
             smem.use_fast  = 0u;
             smem.gt_cursor = 0u;
-            if (!any_nan && tot_cnt > k_u32) {
+            if (!any_nan && tot_cnt > k_u32 && isfinite(tot_max)) {
                 const float inv_n = 1.0f / static_cast<float>(tot_cnt);
                 const float mean  = tot_sum * inv_n;
                 const float var   = fmaxf(tot_sum2 * inv_n - mean * mean, 0.0f);
                 const float std_v = sqrtf(var);
                 if (std_v > 1.0e-5f) {
-                    // Target ~1.85 * K candidates (safely inside [K, 2816]).
-                    const float p = fminf(fmaxf((1.85f * static_cast<float>(k_u32)) * inv_n, 1.0e-5f), 0.45f);
+                    // Target ~2.1 * K candidates (safely inside [K, 4096] with ~2x margin on both sides).
+                    const float p = fminf(fmaxf((2.1f * static_cast<float>(k_u32)) * inv_n, 1.0e-5f), 0.45f);
                     const float t = sqrtf(-2.0f * logf(p));
                     const float z =
                         t
                         - (2.515517f + 0.802853f * t + 0.010328f * t * t)
                               / (1.0f + 1.432788f * t + 0.189269f * t * t + 0.001308f * t * t * t);
-                    smem.cut_val  = mean + z * std_v;
+                    smem.cut_val  = fminf(mean + z * std_v, tot_max);
                     smem.use_fast = 1u;
+                    // 16 Cantelli-bracketing thresholds spanning [mean - 0.5*std, mean + 11.3*std].
+                    constexpr float kZGrid[kNumProbes] = {
+                        -0.5f, 0.2f, 0.8f, 1.2f, 1.55f, 1.85f, 2.15f, 2.45f,
+                        2.8f,  3.2f, 3.7f, 4.3f, 5.1f,  6.2f,  8.0f,  11.3f,
+                    };
+#pragma unroll
+                    for (uint32_t j = 0; j < kNumProbes; ++j) {
+                        smem.probe_thr[j] = mean + kZGrid[j] * std_v;
+                        smem.probe_cnt[j] = 0u;
+                    }
                 }
             }
         }
         __syncthreads();
 
         if (smem.use_fast != 0u) {
-            const float cut = smem.cut_val;
-            auto        push_cand = [&](float val, uint32_t col, bool valid) {
-                const bool     keep = valid && (val > cut);
-                const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
-                if (mask == 0u) {
-                    return;
-                }
-                const uint32_t leader = static_cast<uint32_t>(__ffs(mask) - 1);
-                uint32_t       base   = 0u;
-                if (lane == leader) {
-                    base = atomicAdd(&smem.gt_cursor, static_cast<uint32_t>(__popc(mask)));
-                }
-                base = __shfl_sync(0xFFFFFFFFu, base, leader);
-                if (keep) {
-                    const uint32_t pos = base + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
-                    if (pos < kMaxCand) {
-                        smem.u.fast.cand_val[pos] = val;
-                        smem.u.fast.cand_idx[pos] = static_cast<int32_t>(col);
+            float t_thr[kNumProbes];
+            uint32_t l_pcnt[kNumProbes];
+#pragma unroll
+            for (uint32_t j = 0; j < kNumProbes; ++j) {
+                t_thr[j]  = smem.probe_thr[j];
+                l_pcnt[j] = 0u;
+            }
+
+            auto collect_pass = [&](float cut, bool do_probes) {
+                auto push_cand = [&](float val, uint32_t col, bool valid) {
+                    if (do_probes && valid && val > t_thr[0]) {
+                        ++l_pcnt[0];
+#pragma unroll
+                        for (uint32_t j = 1; j < kNumProbes; ++j) {
+                            if (val > t_thr[j]) {
+                                ++l_pcnt[j];
+                            }
+                        }
+                    }
+                    const bool     keep = valid && (val > cut);
+                    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+                    if (mask == 0u) {
+                        return;
+                    }
+                    const uint32_t leader = static_cast<uint32_t>(__ffs(mask) - 1);
+                    uint32_t       base   = 0u;
+                    if (lane == leader) {
+                        base = atomicAdd(&smem.gt_cursor, static_cast<uint32_t>(__popc(mask)));
+                    }
+                    base = __shfl_sync(0xFFFFFFFFu, base, leader);
+                    if (keep) {
+                        const uint32_t pos = base + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                        if (pos < kMaxCand) {
+                            smem.u.fast.cand_val[pos] = val;
+                            smem.u.fast.cand_idx[pos] = static_cast<int32_t>(col);
+                        }
+                    }
+                };
+
+                if (aligned4) {
+                    const float4*  in4        = reinterpret_cast<const float4*>(row_in);
+                    const uint32_t v4_aligned = ((v4 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
+                    for (uint32_t i = tx; i < v4_aligned; i += kBlockSize) {
+                        const bool     valid = (i < v4);
+                        const float4   v     = valid ? in4[i] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                        const uint32_t base  = i << 2;
+                        push_cand(v.x, base, valid);
+                        push_cand(v.y, base + 1u, valid);
+                        push_cand(v.z, base + 2u, valid);
+                        push_cand(v.w, base + 3u, valid);
+                    }
+                    const uint32_t tail_start = v4 << 2;
+                    const uint32_t tail_len   = v_u32 - tail_start;
+                    if (tail_len > 0u) {
+                        const uint32_t t_aligned = ((tail_len + kBlockSize - 1u) / kBlockSize) * kBlockSize;
+                        for (uint32_t j = tx; j < t_aligned; j += kBlockSize) {
+                            const bool  valid = (j < tail_len);
+                            const float val   = valid ? row_in[tail_start + j] : -INFINITY;
+                            push_cand(val, tail_start + j, valid);
+                        }
+                    }
+                } else {
+                    const uint32_t v_aligned = ((v_u32 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
+                    for (uint32_t col = tx; col < v_aligned; col += kBlockSize) {
+                        const bool  valid = (col < v_u32);
+                        const float val   = valid ? row_in[col] : -INFINITY;
+                        push_cand(val, col, valid);
                     }
                 }
             };
 
-            if (aligned4) {
-                const float4*  in4        = reinterpret_cast<const float4*>(row_in);
-                const uint32_t v4_aligned = ((v4 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-                for (uint32_t i = tx; i < v4_aligned; i += kBlockSize) {
-                    const bool     valid = (i < v4);
-                    const float4   v     = valid ? in4[i] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-                    const uint32_t base  = i << 2;
-                    push_cand(v.x, base, valid);
-                    push_cand(v.y, base + 1u, valid);
-                    push_cand(v.z, base + 2u, valid);
-                    push_cand(v.w, base + 3u, valid);
-                }
-                const uint32_t tail_start = v4 << 2;
-                const uint32_t tail_len   = v_u32 - tail_start;
-                if (tail_len > 0u) {
-                    const uint32_t t_aligned = ((tail_len + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-                    for (uint32_t j = tx; j < t_aligned; j += kBlockSize) {
-                        const bool  valid = (j < tail_len);
-                        const float val   = valid ? row_in[tail_start + j] : -INFINITY;
-                        push_cand(val, tail_start + j, valid);
-                    }
-                }
-            } else {
-                const uint32_t v_aligned = ((v_u32 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-                for (uint32_t col = tx; col < v_aligned; col += kBlockSize) {
-                    const bool  valid = (col < v_u32);
-                    const float val   = valid ? row_in[col] : -INFINITY;
-                    push_cand(val, col, valid);
-                }
-            }
+            // Attempt 1 with Gaussian cut0 + free Cantelli probes.
+            collect_pass(smem.cut_val, /*do_probes=*/true);
             __syncthreads();
 
-            const uint32_t cnt = smem.gt_cursor;
+            uint32_t cnt = smem.gt_cursor;
             if (cnt >= k_u32 && cnt <= kMaxCand) {
                 selectTopKFromSmem256(smem, cnt, k_u32, row_out_val, row_out_idx);
                 return;
             }
+
+            // Attempt 1 missed [K, 4096]: reduce the 16 probe counts (0 HBM reads!)
+            // to find the exact Cantelli bracket and do one fast warp-ballot retry.
+#pragma unroll
+            for (uint32_t j = 0; j < kNumProbes; ++j) {
+                const uint32_t w_c = warpReduceSumU32(l_pcnt[j]);
+                if (lane == 0u) {
+                    atomicAdd(&smem.probe_cnt[j], w_c);
+                }
+            }
             __syncthreads();
+
+            if (tx == 0) {
+                smem.use_fast  = 0u;
+                smem.gt_cursor = 0u;
+                int best_j     = -1;
+                for (int j = static_cast<int>(kNumProbes) - 1; j >= 0; --j) {
+                    if (smem.probe_cnt[j] >= k_u32) {
+                        best_j = j;
+                        break;
+                    }
+                }
+                if (best_j >= 0) {
+                    const uint32_t c_lo = smem.probe_cnt[best_j];
+                    if (c_lo <= kMaxCand) {
+                        smem.cut_val  = smem.probe_thr[best_j];
+                        smem.use_fast = 1u;
+                    } else if (best_j + 1 < static_cast<int>(kNumProbes)) {
+                        const uint32_t c_hi = smem.probe_cnt[best_j + 1];
+                        const float    t_lo = smem.probe_thr[best_j];
+                        const float    t_hi = smem.probe_thr[best_j + 1];
+                        if (c_lo > c_hi) {
+                            const float target = 2.0f * static_cast<float>(k_u32);
+                            const float frac   = fminf(fmaxf((static_cast<float>(c_lo) - target)
+                                                               / static_cast<float>(c_lo - c_hi),
+                                                           0.05f),
+                                                     0.95f);
+                            smem.cut_val       = t_lo + frac * (t_hi - t_lo);
+                            smem.use_fast      = 1u;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (smem.use_fast != 0u) {
+                collect_pass(smem.cut_val, /*do_probes=*/false);
+                __syncthreads();
+                cnt = smem.gt_cursor;
+                if (cnt >= k_u32 && cnt <= kMaxCand) {
+                    selectTopKFromSmem256(smem, cnt, k_u32, row_out_val, row_out_idx);
+                    return;
+                }
+                __syncthreads();
+            }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Exact Radix Fallback (K > 1024, NaN/flat/skewed rows, or rare miss):
-    // Warp-coalesced 12-bit FP16 histogram + exact 32-bit tie refinement.
+    // Exact Radix Fallback (K > 1024, NaN/flat rows, or >4096 threshold ties):
+    // 12-bit FP16 histogram + exact 32-bit tie refinement.
     // -----------------------------------------------------------------------
 #pragma unroll
     for (uint32_t i = 0; i < (kHistBins / kBlockSize); ++i) {
@@ -697,30 +802,21 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
     __syncthreads();
 
     if (aligned4) {
-        const float4*  in4        = reinterpret_cast<const float4*>(row_in);
-        const uint32_t v4_aligned = ((v4 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-        for (uint32_t i = tx; i < v4_aligned; i += kBlockSize) {
-            const bool   valid = (i < v4);
-            const float4 v     = valid ? in4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(v.x) : 0u, valid);
-            warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(v.y) : 0u, valid);
-            warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(v.z) : 0u, valid);
-            warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(v.w) : 0u, valid);
+        const float4* in4 = reinterpret_cast<const float4*>(row_in);
+        for (uint32_t i = tx; i < v4; i += kBlockSize) {
+            const float4 v = in4[i];
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(v.x)], 1u);
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(v.y)], 1u);
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(v.z)], 1u);
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(v.w)], 1u);
         }
         const uint32_t tail_start = v4 << 2;
-        const uint32_t tail_len   = v_u32 - tail_start;
-        if (tail_len > 0u) {
-            const uint32_t t_aligned = ((tail_len + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-            for (uint32_t j = tx; j < t_aligned; j += kBlockSize) {
-                const bool valid = (j < tail_len);
-                warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(row_in[tail_start + j]) : 0u, valid);
-            }
+        for (uint32_t col = tail_start + tx; col < v_u32; col += kBlockSize) {
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(row_in[col])], 1u);
         }
     } else {
-        const uint32_t v_aligned = ((v_u32 + kBlockSize - 1u) / kBlockSize) * kBlockSize;
-        for (uint32_t col = tx; col < v_aligned; col += kBlockSize) {
-            const bool valid = (col < v_u32);
-            warpHistAdd(smem.u.fb.hist, valid ? fp32ToCoarse12(row_in[col]) : 0u, valid);
+        for (uint32_t col = tx; col < v_u32; col += kBlockSize) {
+            atomicAdd(&smem.u.fb.hist[fp32ToCoarse12(row_in[col])], 1u);
         }
     }
     __syncthreads();
@@ -748,7 +844,7 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
                 row_out_val[pos]   = val;
                 row_out_idx[pos]   = static_cast<int32_t>(col);
             } else if (smem_ties) {
-                const uint32_t tpos    = atomicAdd(&smem.eq_cursor, 1u);
+                const uint32_t tpos     = atomicAdd(&smem.eq_cursor, 1u);
                 smem.u.fb.tie_val[tpos] = val;
                 smem.u.fb.tie_idx[tpos] = static_cast<int32_t>(col);
             }

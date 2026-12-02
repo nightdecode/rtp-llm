@@ -1166,6 +1166,10 @@ TEST_F(CudaSamplerTest, testCompactFp32TopKExactAndEdgeCases) {
     torch::manual_seed(20261202);
     auto llm_logits = torch::randn({8, 129280}, fopt) * 3.0f;
     llm_logits.slice(1, 0, 16).add_(12.0f);
+    // Rows 4..7: heavy right-skewed + heavy left-tail LLM logits (exercises adaptive Cantelli retry).
+    auto exp_tail = torch::exp(torch::randn({4, 129280}, fopt) * 0.9f);
+    llm_logits.slice(0, 4, 8).copy_(exp_tail - 3.0f);
+    llm_logits.slice(0, 4, 8).slice(1, 0, 5000).fill_(-12.0f);
     for (int64_t k : {int64_t{512}, int64_t{1024}, int64_t{4096}}) {
         verify_exact_topk(llm_logits, k);
     }
@@ -1396,6 +1400,22 @@ TEST_F(CudaSamplerTest, testCompactGreedySampleEndToEndAndMicrobench) {
                           << " compact_total_us=" << (topk_us + fused_us)
                           << " speedup=" << (full_us / (topk_us + fused_us)) << "x\n";
             }
+        }
+        // Also benchmark heavy-tailed skewed LLM logits at rows=144, K=1024 (exercises Cantelli retry).
+        {
+            auto s_logits = torch::exp(torch::randn({144, vocab}, fopt) * 0.9f) - 3.0f;
+            auto c_idx    = torch::empty({144, 1024}, iopt);
+            auto c_val    = torch::empty({144, 1024}, fopt);
+            const float skew_us = time_us([&]() {
+                invokeCompactFp32TopK(s_logits.data_ptr<float>(),
+                                      c_val.data_ptr<float>(),
+                                      c_idx.data_ptr<int32_t>(),
+                                      144,
+                                      vocab,
+                                      1024,
+                                      stream);
+            });
+            std::cout << "[BENCH_SKEWED] rows=144 V=" << vocab << " K=1024 topk_us=" << skew_us << "\n";
         }
         cudaEventDestroy(ev_s);
         cudaEventDestroy(ev_e);
