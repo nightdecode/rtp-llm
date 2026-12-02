@@ -716,8 +716,11 @@ TEST_F(GenerateStreamStateTest, testNonLinearBoundaryGrowthAvoidsJoinAndPreserve
     stream->incPendingAsyncBookkeeping();
 
     EXPECT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
-    // Pending async KV estimate accounts for the in-flight upper-bound slack across both groups.
-    EXPECT_EQ(stream->estimateInitialNeedBlocks(), 2);
+    // Pending async KV estimate accounts for the in-flight upper-bound slack:
+    // FULL charges reserve_step even at remaining_tokens=0 while SWA charges
+    // decode growth at remaining_tokens>=1.
+    EXPECT_EQ(stream->estimateInitialNeedBlocks(), 1);
+    EXPECT_EQ(stream->estimatePeakNeedBlocks(/*remaining_tokens=*/1), 2);
     // Would deadlock if moveToNext() called waitPendingAsyncBookkeeping() while pending=1.
     ASSERT_EQ(stream->moveToNext(), StreamState::RUNNING);
     EXPECT_EQ(stream->curBlocksNum(), 2u);
@@ -770,10 +773,11 @@ TEST_F(GenerateStreamStateTest, testNonLinearBoundaryGrowthAvoidsJoinAndPreserve
         narrow_input->generate_config->max_new_tokens = 16;
         auto narrow_stream =
             std::make_shared<NormalGenerateStream>(narrow_input, narrow_model_cfg, runtime_config, narrow_ctx, nullptr);
-        narrow_stream->setReserveStep(6);  // 16 slots allocated initially.
+        narrow_stream->setReserveStep(6);  // 16 slots allocated after entering decode.
         narrow_stream->reportEvent(StreamEvents::CanRun);
         ASSERT_EQ(narrow_stream->moveToNext(), StreamState::RUNNING);
         narrow_stream->setIsContextStream(false);
+        ASSERT_EQ(narrow_stream->moveToNext(), StreamState::RUNNING);
 
         GenerateStream::MtpAsyncDeviceState narrow_state;
         narrow_state.async_decode_state_ready          = true;

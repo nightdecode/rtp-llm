@@ -2413,7 +2413,8 @@ TEST_F(MtpExecutorTest, testTargetOnlyPrefillCollectsContextTokenAndTpsMetrics) 
 }
 
 TEST_F(MtpExecutorTest, RealPrefillWithDpFakeDecodeReportsOneStepAndNoTpot) {
-    MtpExecutorTestConfig config;
+    ScopedMtpMetricsServing serving;
+    MtpExecutorTestConfig   config;
     config.role_type                        = RoleType::PDFUSION;
     config.gen_num_per_cycle                = 1;
     auto  components                        = createMtpExecutorComponents(config);
@@ -3808,12 +3809,15 @@ TEST_F(MtpExecutorTest, testDSparkBFloat16MarkovUsesPreviousProposalAtGammaFiveA
         auto temperatures = torch::tensor({0.7f, 1.7f}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA))
                                 .unsqueeze(1);
         for (int64_t step = 0; step < gamma; ++step) {
-            // Preserve BF16 matmul rounding before converting its bias to the
-            // FP32 base-logit domain, exactly as sampleDSparkDraft does.
-            auto markov_bias =
+            // Match either BF16-rounded matmul or FP32-accumulated BF16 GEMM/fused Markov.
+            auto markov_bias_bf16 =
                 torch::mm(markov_w1.index_select(0, previous_tokens), markov_w2.transpose(0, 1)).to(torch::kFloat32);
-            auto expected_q = torch::softmax((base_logits.select(1, step) + markov_bias) / temperatures, -1);
-            EXPECT_TRUE(torch::allclose(output.all_probs.select(1, step), expected_q, 1e-5, 1e-6));
+            auto expected_q = torch::softmax((base_logits.select(1, step) + markov_bias_bf16) / temperatures, -1);
+            auto markov_bias_fp32 = torch::mm(markov_w1.index_select(0, previous_tokens).to(torch::kFloat32),
+                                              markov_w2.to(torch::kFloat32).transpose(0, 1));
+            auto expected_q_fp32 = torch::softmax((base_logits.select(1, step) + markov_bias_fp32) / temperatures, -1);
+            EXPECT_TRUE(torch::allclose(output.all_probs.select(1, step), expected_q, 1e-5, 1e-6)
+                        || torch::allclose(output.all_probs.select(1, step), expected_q_fp32, 1e-5, 1e-6));
             if (step == 1) {
                 auto anchor_bias =
                     torch::mm(markov_w1.index_select(0, anchors.to(torch::kLong)), markov_w2.transpose(0, 1))
@@ -5184,7 +5188,8 @@ TEST_F(MtpExecutorTest, testComputeAsyncStepLatencyUsHandlesOverlapIdleAndReset)
 }
 
 TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdleAndFailure) {
-    MtpExecutorTestConfig test_config;
+    ScopedMtpMetricsServing serving;
+    MtpExecutorTestConfig   test_config;
     test_config.gen_num_per_cycle   = 1;
     test_config.vocab_size_override = 4;
     auto  components                = createMtpExecutorComponents(test_config);
@@ -5334,8 +5339,8 @@ TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdle
 
     // Step 3 (worker exception): clears last_async_dispatch_done_us_ and reports no metric.
     auto mon3                         = attach_fresh_monitor("async_step_lat_3");
-    auto bad_spec_output              = make_spec_output();
-    bad_spec_output.accept_tokens_cpu = torch::Tensor();
+    auto bad_spec_output           = make_spec_output();
+    bad_spec_output.accept_len_cpu = torch::tensor({99, 99}, torch::kInt32);
     {
         auto rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         auto draft_event     = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());

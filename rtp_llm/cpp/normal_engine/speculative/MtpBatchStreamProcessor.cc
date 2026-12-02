@@ -1631,73 +1631,6 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     };
 
     const auto all_streams = stream_groups.allStreams();
-    // Fast path: consume next-step propose tokens published by dispatchDecodeAsync.
-    // Mixed batches (e.g. a freshly prefilled PDFUSION stream alongside steady
-    // async streams) pick per-row so steady rows never fall back to reading
-    // worker-owned SPOutputBuffer fields.
-    {
-        std::vector<torch::Tensor> propose_slices_gpu;
-        propose_slices_gpu.reserve(batch_size);
-        bool any_state_propose = false;
-        bool all_state_propose = !all_streams.empty();
-        for (const auto& stream : all_streams) {
-            const auto    state = stream->getMtpAsyncDeviceState();
-            torch::Tensor gpu_t = state.propose_tokens_gpu;
-            if (gpu_t.defined() && gpu_t.is_cuda()) {
-                any_state_propose = true;
-                propose_slices_gpu.push_back(lastColumnAsFlat(gpu_t));
-            } else {
-                all_state_propose = false;
-            }
-        }
-        if (all_state_propose) {
-            auto combo_tokens_gpu         = torch::cat(propose_slices_gpu, 0).to(torch::kInt32);
-            model_input.combo_tokens      = std::move(combo_tokens_gpu);
-            model_input.lm_output_indexes = makeCudaInt32Range(model_input.combo_tokens.numel());
-            set_decode_prefix_lengths();
-            const bool restored_pos   = restore_device_position_ids();
-            model_input.input_lengths = toCudaInt32(model_input.input_lengths, host_holder);
-            if (!restored_pos && device_positions) {
-                expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
-            }
-            return;
-        }
-        if (any_state_propose) {
-            std::vector<torch::Tensor> mixed_slices;
-            mixed_slices.reserve(batch_size);
-            for (const auto& stream : all_streams) {
-                const auto    state = stream->getMtpAsyncDeviceState();
-                torch::Tensor gpu_t = state.propose_tokens_gpu;
-                if (gpu_t.defined() && gpu_t.is_cuda()) {
-                    mixed_slices.push_back(lastColumnAsFlat(gpu_t).to(torch::kInt32).reshape({1}));
-                    continue;
-                }
-                logMtpStateFallback(stream, "propose_tokens_gpu_missing");
-                auto sp_output_buffer = stream->getSPOutputBuffer();
-                RTP_LLM_CHECK_WITH_INFO(
-                    sp_output_buffer != nullptr, "missing SPOutputBuffer for stream %ld", stream->streamId());
-                if (sp_output_buffer->propose_tokens_gpu.defined() && sp_output_buffer->propose_tokens_gpu.is_cuda()) {
-                    mixed_slices.push_back(
-                        lastColumnAsFlat(sp_output_buffer->propose_tokens_gpu).to(torch::kInt32).reshape({1}));
-                } else {
-                    auto token_cpu = torch::full({1},
-                                                 sp_output_buffer->tokens.data_ptr<int>()[1],
-                                                 torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
-                    mixed_slices.push_back(toCudaInt32(token_cpu, host_holder).reshape({1}));
-                }
-            }
-            model_input.combo_tokens      = torch::cat(mixed_slices, 0).to(torch::kInt32);
-            model_input.lm_output_indexes = makeCudaInt32Range(model_input.combo_tokens.numel());
-            set_decode_prefix_lengths();
-            const bool restored_pos   = restore_device_position_ids();
-            model_input.input_lengths = toCudaInt32(model_input.input_lengths, host_holder);
-            if (!restored_pos && device_positions) {
-                expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
-            }
-            return;
-        }
-    }
-
     // Mixed admission keeps each steady row on device; only idle fresh rows
     // may read the host token buffer and the generic gatherer's host length.
     const bool has_device_row = std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
@@ -1729,9 +1662,10 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         model_input.combo_tokens      = torch::cat(proposals).to(torch::kInt32);
         model_input.sequence_lengths  = torch::cat(prefixes).contiguous();
         model_input.prefix_lengths    = model_input.sequence_lengths;
+        const bool restored_pos       = restore_device_position_ids();
         model_input.input_lengths     = toCudaInt32(model_input.input_lengths, host_holder);
         model_input.lm_output_indexes = makeCudaInt32Range(batch_size);
-        if (device_positions) {
+        if (!restored_pos && device_positions) {
             expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
         }
         return;
@@ -1856,7 +1790,6 @@ void MtpBatchStreamProcessor::prepareOneStepSpecDecodeModelInput(const StreamGro
     }
 
     if (gatherMtpDecodeModelInputFromDeviceState(stream_groups, model_input, host_holder)) {
-        expandTargetVerifyPositionIds(stream_groups, model_input, torch::Tensor(), 0, &host_holder);
         return;
     }
 

@@ -337,16 +337,16 @@ TEST_F(MtpBatchStreamProcessorTest, SamplerHistoryGateAndDraftEventAcrossRounds)
     stream->generateConfig()->temperature = 1.0f;
     auto                    groups        = StreamGroups({stream});
     MtpBatchStreamProcessor processor(model_config, {}, {}, makeProcessorCacheConfig(), sp_config, false);
-    GptModelOutputs         output;
-    output.logits = torch::zeros({3, 32}, torch::TensorOptions().device(torch::kCUDA));
-    output.logits.select(1, 7).fill_(5.0f);
-    output.logits.select(1, 31).fill_(4.0f);
-    Sampler    sampler({});
-    auto       draft = torch::empty({1, 2}, output.logits.options().dtype(torch::kInt32));
-    const auto main  = cuda_graph::graphGetCurrentStream();
+    GptModelOutputs output;
+    Sampler         sampler({});
+    auto            draft = torch::empty({1, 2}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32));
+    const auto      main  = cuda_graph::graphGetCurrentStream();
 
     std::vector<torch::Tensor> histories;
     for (int round = 0; round < 6; ++round) {
+        output.logits = torch::zeros({3, 32}, torch::TensorOptions().device(torch::kCUDA));
+        output.logits.select(1, 7).fill_(5.0f);
+        output.logits.select(1, 31).fill_(4.0f);
         stream->generateConfig()->no_repeat_ngram_size = round % 2 == 0 ? 0 : 2;
         stream->generateConfig()->repetition_penalty   = round % 2 == 0 ? 1.0f : 2.0f;
         draft.fill_(10 + round);
@@ -2481,19 +2481,19 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseLinearSnapshotCommitsAcceptedState
     constexpr int32_t null_block  = -1;
 
     auto                 current = torch::full({group_count, batch_size, block_count}, null_block, torch::kInt32);
-    std::vector<int32_t> previous_lengths;
+    std::vector<int32_t> decode_prefix_lengths;
     std::vector<int32_t> accept_lengths;
     // A physical state's payload is represented by the number of tokens it
     // incorporates. This checks the decode contract independently of the
     // host/GPU swap-index helpers, including rejected speculative states.
     std::vector<int32_t> state_tokens(group_count * batch_size * block_count + 1, -1);
-    previous_lengths.reserve(batch_size);
+    decode_prefix_lengths.reserve(batch_size);
     accept_lengths.reserve(batch_size);
     for (int32_t offset = 0; offset < block_size; ++offset) {
         for (int32_t accept = 1; accept <= verify_size; ++accept) {
             const int64_t batch  = offset * verify_size + accept - 1;
             const int32_t cached = first_write * block_size + offset;
-            previous_lengths.push_back(cached + 1);
+            decode_prefix_lengths.push_back(cached);
             accept_lengths.push_back(accept);
             for (int64_t group = 0; group < group_count; ++group) {
                 auto*         row   = current.select(0, group).select(0, batch).data_ptr<int32_t>();
@@ -2522,7 +2522,7 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseLinearSnapshotCommitsAcceptedState
     auto device_current = current.to(torch::kCUDA);
     auto actual         = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
                       device_current,
-                      torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
+                      torch::tensor(decode_prefix_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
                       {CacheGroupType::LINEAR, CacheGroupType::FULL, CacheGroupType::LINEAR},
                       block_size)
@@ -2531,7 +2531,7 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseLinearSnapshotCommitsAcceptedState
     EXPECT_TRUE(torch::equal(device_current.cpu(), current));
     EXPECT_TRUE(torch::equal(actual.select(0, 1), current.select(0, 1)));
     for (int64_t batch = 0; batch < batch_size; ++batch) {
-        const int32_t cached      = previous_lengths[batch] - 1;
+        const int32_t cached      = decode_prefix_lengths[batch];
         const int32_t accept      = accept_lengths[batch];
         const int32_t next_cached = cached + accept;
         SCOPED_TRACE(::testing::Message() << "cached=" << cached << " accept=" << accept);
