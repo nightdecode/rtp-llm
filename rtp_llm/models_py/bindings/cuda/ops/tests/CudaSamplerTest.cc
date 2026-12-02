@@ -426,6 +426,114 @@ TEST_F(CudaSamplerTest, testCudaSamplingKernelTopKTopP) {
     assertTokenIn(output_token_ids_host, 23, {7, 8});
 }
 
+TEST_F(CudaSamplerTest, testAirTopPRenormHandlesFlatRowsInMixedBatch) {
+    // Regression: the DSpARK packed target-verify path scatters
+    // [packed_rows, vocab] logits into a zero-filled dense buffer, so the
+    // unverified tail rows reach the sampler as all-zero logits. softmax(0) is
+    // exactly uniform, which puts every element of such a row into a single
+    // radix bucket. The histogram update must fold a converged warp that maps
+    // to one bucket into a single atomic; otherwise the per-element shared
+    // atomics serialize and the three radix sweeps cost milliseconds instead
+    // of microseconds. This also guards the warp-aggregation fast path against
+    // deadlocking on the divergent tail of the vectorized sweep.
+    //
+    // 8192 is above NUM_BUCKETS and is not the 4096 special case, so this
+    // takes the radix path.
+    constexpr int64_t  batch = 4, width = 8192;
+    const float        flat = 1.0f / static_cast<float>(width);
+    std::vector<float> values(batch * width, flat);
+    // Rows 0 and 2 are peaked; rows 1 and 3 stay exactly flat.
+    for (int64_t row : {int64_t{0}, int64_t{2}}) {
+        for (int64_t col = 0; col < width; ++col)
+            values[row * width + col] = 0.0f;
+        values[row * width]     = 0.5f;
+        values[row * width + 1] = 0.3f;
+        values[row * width + 2] = 0.2f;
+    }
+    auto probs  = cudaTensor(values, {batch, width});
+    auto output = torch::empty_like(probs);
+    auto top_p  = pinnedFloatTensor({0.95f, 0.95f, 0.95f, 0.95f}).to(torch::kCUDA);
+    top_p_renorm_probs(probs, output, top_p, 1.0);
+    check_cuda_error();
+
+    // A flat row is already normalized inside the nucleus: every element is
+    // >= the threshold, so renormalization is the identity.
+    for (int64_t row : {int64_t{1}, int64_t{3}}) {
+        auto out_row = toHostFloat(output.select(0, row));
+        for (int64_t col = 0; col < width; col += 64)
+            EXPECT_NEAR(out_row[col], flat, 1e-7f) << "row " << row << " col " << col;
+        EXPECT_NEAR(output.select(0, row).sum().item<float>(), 1.0f, 1e-4f);
+    }
+    // The peaked rows keep the ordinary top-p semantics. 0.95 keeps the whole
+    // {0.5, 0.3, 0.2} nucleus, so the renormalized row is unchanged.
+    auto expected = cudaTensor({0.5f, 0.3f, 0.2f}, {3});
+    for (int64_t row : {int64_t{0}, int64_t{2}}) {
+        EXPECT_TRUE(torch::allclose(output.select(0, row).slice(0, 0, 3), expected, 1e-5, 1e-6));
+        EXPECT_NEAR(output.select(0, row).sum().item<float>(), 1.0f, 1e-5f);
+    }
+}
+
+TEST_F(CudaSamplerTest, testAirTopPRenormLargeVocabMultiBlockMatchesReference) {
+    // Covers both 16-byte-aligned float4 (128800) and unaligned tail (128803)
+    // shapes on the multi-block AirTopPRenormApplySum/Scale path, including
+    // mixed top_p=1.0, flat, and peaked rows, plus in-place and determinism.
+    auto options = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
+    for (int64_t width : {int64_t{128800}, int64_t{128803}}) {
+        constexpr int64_t batch = 4;
+        torch::manual_seed(20261125 + width);
+        auto logits = torch::randn({batch, width}, options) * 2.5f;
+        auto probs  = torch::softmax(logits, -1).contiguous();
+        // Make row 3 exactly flat to also exercise uniform-row behavior.
+        probs.select(0, 3).fill_(1.0f / static_cast<float>(width));
+
+        auto top_p   = torch::tensor({1.0f, 0.55f, 0.95f, 0.90f}, options);
+        auto out_a   = torch::empty_like(probs);
+        auto out_b   = torch::empty_like(probs);
+        auto inplace = probs.clone();
+
+        top_p_renorm_probs(probs, out_a, top_p, 1.0);
+        top_p_renorm_probs(probs, out_b, top_p, 1.0);
+        top_p_renorm_probs(inplace, inplace, top_p, 1.0);
+        check_cuda_error();
+
+        EXPECT_TRUE(torch::equal(out_a, out_b)) << "width=" << width;
+        EXPECT_TRUE(torch::equal(out_a, inplace)) << "width=" << width;
+        EXPECT_TRUE(torch::equal(out_a.select(0, 0), probs.select(0, 0))) << "width=" << width;
+
+        auto        host_probs   = toHostFloat(probs);
+        auto        host_output  = toHostFloat(out_a);
+        const float thresholds[] = {1.0f, 0.55f, 0.95f, 0.90f};
+        for (int64_t row = 1; row < batch; ++row) {
+            std::vector<float> sorted(host_probs.begin() + row * width, host_probs.begin() + (row + 1) * width);
+            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+            float mass   = 0.0f;
+            float cutoff = 0.0f;
+            for (float value : sorted) {
+                mass += value;
+                cutoff = value;
+                if (mass >= thresholds[row])
+                    break;
+            }
+            double kept_mass = 0.0;
+            for (int64_t col = 0; col < width; ++col) {
+                float value = host_probs[row * width + col];
+                if (value >= cutoff)
+                    kept_mass += static_cast<double>(value);
+            }
+            float max_err = 0.0f;
+            for (int64_t col = 0; col < width; ++col) {
+                float value    = host_probs[row * width + col];
+                float expected = value >= cutoff ? static_cast<float>(value / kept_mass) : 0.0f;
+                float err      = std::abs(host_output[row * width + col] - expected);
+                if (err > max_err)
+                    max_err = err;
+            }
+            EXPECT_LT(max_err, 1e-5f) << "width=" << width << " row=" << row;
+            EXPECT_NEAR(out_a.select(0, row).sum().item<float>(), 1.0f, 1e-4f) << "width=" << width << " row=" << row;
+        }
+    }
+}
+
 TEST_F(CudaSamplerTest, testCudaSamplingKernelFailed) {
     size_t batch_size = 4;
     auto   logits_t   = cudaTensor(
