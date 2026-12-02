@@ -697,12 +697,17 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     const float*   row_in  = probs + static_cast<int64_t>(row_idx) * d;
     float*         row_out = renormed_prob + static_cast<int64_t>(row_idx) * d;
 
-    using BlockReduce = cub::BlockReduce<float, BLOCK_THREADS>;
+    using BlockReduce       = cub::BlockReduce<float, BLOCK_THREADS>;
+    using BlockReduceDouble = cub::BlockReduce<double, BLOCK_THREADS>;
 
-    __shared__ typename BlockReduce::TempStorage reduce_smem;
-    __shared__ float                             s_vals[kMaxSmemCand];
-    __shared__ uint32_t                          s_cnt;
-    __shared__ float                             s_bcast[10];
+    __shared__ union {
+        typename BlockReduce::TempStorage       f;
+        typename BlockReduceDouble::TempStorage d;
+    } reduce_smem;
+    __shared__ float    s_vals[kMaxSmemCand];
+    __shared__ uint32_t s_cnt;
+    __shared__ float    s_bcast[10];
+    __shared__ double   s_dbcast[2];
 
     const bool aligned_vec4 = (reinterpret_cast<uintptr_t>(row_in) % 16 == 0)
                               && (reinterpret_cast<uintptr_t>(row_out) % 16 == 0) && ((d & 3u) == 0);
@@ -738,7 +743,7 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                 thread_sum += row_in[i];
             }
         }
-        float row_sum = BlockReduce(reduce_smem).Sum(thread_sum);
+        float row_sum = BlockReduce(reduce_smem.f).Sum(thread_sum);
         if (tx == 0) {
             s_bcast[0] = (row_sum <= 1e-8f) ? 1.0f : (1.0f / row_sum);
         }
@@ -858,9 +863,9 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     }
     __syncthreads();
 
-    float max_val = BlockReduce(reduce_smem).Reduce(thread_max, FastTopPMaxOp{});
+    float max_val = BlockReduce(reduce_smem.f).Reduce(thread_max, FastTopPMaxOp{});
     __syncthreads();
-    float sum_gt = BlockReduce(reduce_smem).Sum(thread_sum_gt);
+    float sum_gt = BlockReduce(reduce_smem.f).Sum(thread_sum_gt);
     if (tx == 0) {
         s_bcast[0] = max_val;
         s_bcast[1] = sum_gt;
@@ -881,7 +886,7 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
 #pragma unroll
         for (int o = 0; o < 8; ++o) {
             __syncthreads();
-            float s = BlockReduce(reduce_smem).Sum(t_oct[o]);
+            float s = BlockReduce(reduce_smem.f).Sum(t_oct[o]);
             if (tx == 0) s_bcast[o] = sum_gt + s;
         }
         __syncthreads();
@@ -901,38 +906,40 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     float min_gt_low, max_le_high;
     int iter = 0;
     if (use_smem) {
-        // Ultra-fast in-SMEM ternary search (0 HBM reads!)
+        // Ultra-fast in-SMEM ternary search (0 HBM reads!).
+        // Accumulate candidate sums in double so warp ballot compaction order
+        // never introduces 1-ULP nondeterminism in sum_low or pivot decisions.
         do {
             const float pivot_0 = __fdiv_rn(__fadd_rn(high, __fmul_rn(2.0f, low)), 3.0f);
             const float pivot_1 = __fdiv_rn(__fadd_rn(__fmul_rn(2.0f, high), low), 3.0f);
-            float t_agg0 = 0.0f, t_agg1 = 0.0f;
+            double      t_agg0 = 0.0, t_agg1 = 0.0;
             min_gt_low  = high;
             max_le_high = low;
             for (uint32_t i = tx; i < cnt; i += BLOCK_THREADS) {
                 float v = s_vals[i];
-                if (v > pivot_0) t_agg0 += v;
-                if (v > pivot_1) t_agg1 += v;
+                if (v > pivot_0) t_agg0 += static_cast<double>(v);
+                if (v > pivot_1) t_agg1 += static_cast<double>(v);
                 if (v > low) min_gt_low = fminf(min_gt_low, v);
                 if (v <= high) max_le_high = fmaxf(max_le_high, v);
             }
-            float agg0 = BlockReduce(reduce_smem).Sum(t_agg0);
+            double agg0_d = BlockReduceDouble(reduce_smem.d).Sum(t_agg0);
             __syncthreads();
-            float agg1 = BlockReduce(reduce_smem).Sum(t_agg1);
+            double agg1_d = BlockReduceDouble(reduce_smem.d).Sum(t_agg1);
             __syncthreads();
-            min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
+            min_gt_low = BlockReduce(reduce_smem.f).Reduce(min_gt_low, FastTopPMinOp{});
             __syncthreads();
-            max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
+            max_le_high = BlockReduce(reduce_smem.f).Reduce(max_le_high, FastTopPMaxOp{});
             if (tx == 0) {
-                s_bcast[0] = agg0;
-                s_bcast[1] = agg1;
-                s_bcast[2] = min_gt_low;
-                s_bcast[3] = max_le_high;
+                s_dbcast[0] = agg0_d;
+                s_dbcast[1] = agg1_d;
+                s_bcast[2]  = min_gt_low;
+                s_bcast[3]  = max_le_high;
             }
             __syncthreads();
-            agg0        = s_bcast[0];
-            agg1        = s_bcast[1];
-            min_gt_low  = s_bcast[2];
-            max_le_high = s_bcast[3];
+            const float agg0 = static_cast<float>(s_dbcast[0]);
+            const float agg1 = static_cast<float>(s_dbcast[1]);
+            min_gt_low       = s_bcast[2];
+            max_le_high      = s_bcast[3];
             if (agg1 >= p) {
                 low     = pivot_1;
                 sum_low = agg1;
@@ -991,13 +998,13 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
 #pragma unroll
             for (int k = 0; k < 7; ++k) {
                 __syncthreads();
-                float s = BlockReduce(reduce_smem).Sum(t_agg[k]);
+                float s = BlockReduce(reduce_smem.f).Sum(t_agg[k]);
                 if (tx == 0) s_bcast[k] = s;
             }
             __syncthreads();
-            min_gt_low = BlockReduce(reduce_smem).Reduce(min_gt_low, FastTopPMinOp{});
+            min_gt_low = BlockReduce(reduce_smem.f).Reduce(min_gt_low, FastTopPMinOp{});
             __syncthreads();
-            max_le_high = BlockReduce(reduce_smem).Reduce(max_le_high, FastTopPMaxOp{});
+            max_le_high = BlockReduce(reduce_smem.f).Reduce(max_le_high, FastTopPMaxOp{});
             if (tx == 0) {
                 s_bcast[7] = min_gt_low;
                 s_bcast[8] = max_le_high;
