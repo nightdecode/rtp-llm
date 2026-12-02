@@ -297,7 +297,7 @@ def write_states(fused, state_pool, state_slots):
     )
 
 
-@triton.jit(do_not_specialize=["T", "B", "BT_STRIDE"])
+@triton.jit(do_not_specialize=["T", "B", "BT_STRIDE", "NUM_CACHE_BLOCKS"])
 def _gather_cp_padded(
     CACHE,
     BT,
@@ -307,6 +307,7 @@ def _gather_cp_padded(
     T,
     B,
     BT_STRIDE,
+    NUM_CACHE_BLOCKS,
     EB: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -321,25 +322,30 @@ def _gather_cp_padded(
         req = tl.where(here, b, req)
         local = tl.where(here, (t - begin).to(tl.int32), local)
     actual = tl.load(ACTUAL_LENS + req, live, 0).to(tl.int32)
-    valid = live & (local < actual)
+    valid = live & (local >= 0) & (local < actual)
+    col = (local // EB).to(tl.int64)
+    in_bt = valid & (col >= 0) & (col < BT_STRIDE)
+    safe_col = tl.where(in_bt, col, 0)
     physical = tl.load(
-        BT + req.to(tl.int64) * BT_STRIDE + (local // EB).to(tl.int64),
-        valid,
-        0,
+        BT + req.to(tl.int64) * BT_STRIDE + safe_col,
+        in_bt,
+        -1,
     ).to(tl.int64)
+    in_cache = in_bt & (physical >= 0) & (physical < NUM_CACHE_BLOCKS)
+    safe_physical = tl.where(in_cache, physical, 0)
     slot = (local % EB).to(tl.int64)
     d = tl.arange(0, 64).to(tl.int64)
     block_bytes = tl.full((), EB * 68, tl.int64)
     payload = tl.load(
-        CACHE + physical[:, None] * block_bytes + slot[:, None] * 64 + d[None, :],
-        valid[:, None],
+        CACHE + safe_physical[:, None] * block_bytes + slot[:, None] * 64 + d[None, :],
+        in_cache[:, None],
         0,
     )
     tl.store(OUT + t[:, None] * 68 + d[None, :], payload, live[:, None])
     s = tl.arange(0, 4).to(tl.int64)
     scales = tl.load(
-        CACHE + physical[:, None] * block_bytes + EB * 64 + slot[:, None] * 4 + s[None, :],
-        valid[:, None],
+        CACHE + safe_physical[:, None] * block_bytes + EB * 64 + slot[:, None] * 4 + s[None, :],
+        in_cache[:, None],
         0,
     )
     tl.store(OUT + t[:, None] * 68 + 64 + s[None, :], scales, live[:, None])
@@ -382,6 +388,7 @@ def gather_k_cp_padded(
         total_padded,
         b,
         int(block_table.stride(0)),
+        int(cache.shape[0]),
         int(entries),
         16,
     )

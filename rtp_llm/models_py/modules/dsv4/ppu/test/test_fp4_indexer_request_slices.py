@@ -483,6 +483,100 @@ class PpuFP4IndexerRequestSlicesTest(unittest.TestCase):
         self.assertTrue(torch.equal(got_k, ref_k))
         self.assertTrue(torch.equal(got_ks, ref_ks))
 
+        # 3. Bounds safety: NULL (-1), OOB physical (>= num_blocks), and narrow BT_STRIDE.
+        bad_bt = torch.tensor([[-1, total_blocks + 5]], dtype=torch.int32, device=device)
+        bad_padded = torch.tensor([eb * 3], dtype=torch.int64, device=device)
+        bad_actual = torch.tensor([eb * 3], dtype=torch.int64, device=device)
+        safe_out = gather_k_cp_padded(
+            full_cache, bad_bt, bad_padded, bad_actual, eb * 3, eb
+        )
+        self.assertEqual(tuple(safe_out.shape), (eb * 3, 68))
+        self.assertTrue(torch.all(safe_out == 0))
+
+    def test_ppu_fp8_compressor_read_before_write_and_hca_skip(self):
+        from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor import (
+            CompressorFP8 as PpuCompressorFP8,
+        )
+
+        for label, overlap, compress_ratio, expect_gather in (
+            ("csa_prefix_read_before_write", True, 4, True),
+            ("hca_aligned_skips_gather", False, 128, False),
+        ):
+            with self.subTest(label=label):
+                comp = PpuCompressorFP8.__new__(PpuCompressorFP8)
+                torch.nn.Module.__init__(comp)
+                comp._cp_ctx = SimpleNamespace(cp_size=8, cp_rank=0, kv_cache_sharded=True)
+                comp._state_pool_3d = torch.zeros((3, 2, 1024), dtype=torch.float32)
+                comp._kv_pool_view = torch.zeros((2, 64, 584), dtype=torch.uint8)
+                comp._state_block_table = torch.ones((1, 2), dtype=torch.int32)
+                comp._kv_block_table = torch.ones((1, 2), dtype=torch.int32)
+                comp._cos_sin_cache = torch.zeros((64, 64), dtype=torch.float32)
+                comp._state_tokens_per_block = 2048
+                comp._platform_provider = None
+                comp.overlap = overlap
+                comp.compress_ratio = compress_ratio
+                comp.head_dim = 512
+                comp.rope_head_dim = 64
+                comp.norm = SimpleNamespace(weight=torch.ones(512, dtype=torch.bfloat16))
+                comp.norm_eps = 1e-6
+                comp.ape = torch.zeros((compress_ratio, 512 * (1 + int(overlap))), dtype=torch.float32)
+
+                kv_flat = torch.randn((8, 512 * (1 + int(overlap))), dtype=torch.float32)
+                score_flat = torch.randn((8, 512 * (1 + int(overlap))), dtype=torch.float32)
+                meta = SimpleNamespace(
+                    positions=torch.arange(2048, 2056, dtype=torch.int64),
+                    token_to_req=torch.zeros(8, dtype=torch.int32),
+                    state_slots=torch.arange(8, dtype=torch.int64),
+                    kv_slots=torch.full((8,), -1, dtype=torch.int64),
+                    has_prefix=True,
+                    is_batched=True,
+                    seq_start_per_req=torch.tensor([2048], dtype=torch.int64),
+                    cu_seq_per_req=torch.tensor([0, 8], dtype=torch.int64),
+                )
+                events = []
+                gathered_state = torch.zeros((2, 16, 1024), dtype=torch.float32)
+                gathered_bt = torch.tensor([[1, 0]], dtype=torch.int32)
+
+                def fake_gather(*args, **kwargs):
+                    events.append("gather_state")
+                    return gathered_state, gathered_bt
+
+                def fake_compress(*args, **kwargs):
+                    events.append(("compress_kv_write", args[0] is gathered_state))
+
+                def fake_save(*args, **kwargs):
+                    events.append("save_partial_states")
+
+                with patch(
+                    "rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor._build_cp_full_state_read_cache",
+                    side_effect=fake_gather,
+                ), patch(
+                    "rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor.run_fused_compress_kv_write",
+                    side_effect=fake_compress,
+                ), patch(
+                    "rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.compressor.run_save_partial_states",
+                    side_effect=fake_save,
+                ):
+                    comp._launch(kv_flat, score_flat, meta, seq_start=2048, is_decode=False)
+
+                if expect_gather:
+                    self.assertEqual(
+                        events,
+                        [
+                            "gather_state",
+                            ("compress_kv_write", True),
+                            "save_partial_states",
+                        ],
+                    )
+                else:
+                    self.assertEqual(
+                        events,
+                        [
+                            ("compress_kv_write", False),
+                            "save_partial_states",
+                        ],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

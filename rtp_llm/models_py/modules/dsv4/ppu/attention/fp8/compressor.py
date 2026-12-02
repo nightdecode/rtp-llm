@@ -210,17 +210,6 @@ class CompressorFP8(_BaseCompressorFP8):
         cos_sin_cache = self._cos_sin_cache
         assert cos_sin_cache is not None
 
-        with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
-            run_save_partial_states(
-                kv_flat,
-                score_flat,
-                self.ape,
-                meta.positions,
-                self._state_pool_3d,
-                meta.state_slots,
-                compress_ratio=self.compress_ratio,
-            )
-
         # Decode path passes seq_start=None: disable the raw branch so the
         # kernel only reads state_cache. seq_start value is then irrelevant.
         # Phase-3a part 4c: when meta carries per-request raw windows, the
@@ -232,9 +221,36 @@ class CompressorFP8(_BaseCompressorFP8):
             and meta.cu_seq_per_req is not None
         )
         raw_disabled = (seq_start is None) and not use_varlen_raw
+
+        # When raw_disabled is True (decode), compress_kv_write reads current
+        # tokens from state_cache so save_partial_states must run first.
+        # When raw_disabled is False (prefill), compress_kv_write reads current
+        # tokens directly from kv_flat/score_flat and prefix history from
+        # state_cache; read/gather prefix history BEFORE save_partial_states so
+        # state-ring wrap-around cannot overwrite unread prefix history
+        # (matching PpuFP4Compressor._launch).
+        if raw_disabled:
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
+
         state_cache_for_read = self._state_pool_3d
         state_block_table_for_read = self._state_block_table
-        if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
+        if _cp_sliced_state_read_needed(
+            meta,
+            self._cp_ctx,
+            raw_disabled,
+            overlap=self.overlap,
+            compress_ratio=self.compress_ratio,
+            state_tokens_per_block=self._state_tokens_per_block,
+        ):
             with record_function_range(
                 "dsv4.fp8.compressor.launch.cp_gather_state_read_cache"
             ):
@@ -285,6 +301,18 @@ class CompressorFP8(_BaseCompressorFP8):
                 state_tokens_per_block=self._state_tokens_per_block,
                 **decode_options,
             )
+
+        if not raw_disabled:
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
 
     def start_prefill(
         self,

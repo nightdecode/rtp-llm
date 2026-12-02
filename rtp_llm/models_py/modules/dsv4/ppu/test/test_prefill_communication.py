@@ -158,6 +158,52 @@ class PrefillCommunicationTest(unittest.TestCase):
             ["self.parallelism_config"],
         )
 
+    def test_cp8_prefill_also_warms_up_all_gather(self):
+        gather_calls = []
+        fake_gather = Mock(
+            side_effect=lambda *a: (
+                gather_calls.append(a),
+                self.events.append("all_gather"),
+            )
+        )
+        cp8_cfg = SimpleNamespace(
+            role_type="prefill",
+            tp_size=8,
+            world_size=8,
+            local_rank=6,
+            prefill_cp_config=SimpleNamespace(prefill_cp_size=8),
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "rtp_llm.models_py.distributed.collective_torch": SimpleNamespace(
+                    Group=SimpleNamespace(TP=self.group),
+                    all_reduce=self.reduce,
+                    all_gather=fake_gather,
+                )
+            },
+        ), patch.dict(
+            os.environ,
+            {
+                "DSV4_PPU_TP_COMM_WARMUP": "1",
+                "DSV4_PPU_ENABLE_PREFILL_CP": "1",
+            },
+        ):
+            self.assertTrue(self.module.maybe_warmup_ppu_tp_communication(cp8_cfg))
+        self.assertEqual(len(gather_calls), 2)
+        self.assertEqual(
+            self.events,
+            [
+                "allocate",
+                "reduce",
+                "allocate",
+                "all_gather",
+                "allocate",
+                "all_gather",
+                "synchronize",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,18 @@ def maybe_warmup_ppu_tp_communication(parallelism_config, *, options=None) -> bo
         # Zeros avoid consuming sampling RNG or touching model buffers.
         buffer = torch.zeros(128 * 1024, dtype=torch.bfloat16, device=device)
         all_reduce(buffer, Group.TP)
+        if is_cp8_prefill:
+            # CP8 prefill relies heavily on TP-group all_gather across variable
+            # BF16/uint8 payloads (KV/state/indexer/MoE slices). Warm up PCCL's
+            # all_gather workspace before KV budgeting claims remaining HBM.
+            from rtp_llm.models_py.distributed.collective_torch import all_gather
+
+            all_gather(
+                torch.zeros(32 * 1024, dtype=torch.uint8, device=device), Group.TP
+            )
+            all_gather(
+                torch.zeros(128 * 1024, dtype=torch.bfloat16, device=device), Group.TP
+            )
         # Startup only: establish completion before weights and KV budgeting.
         # Fail startup on error; continuing with a failed communicator is unsafe.
         torch.cuda.current_stream(device).synchronize()

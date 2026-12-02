@@ -1036,6 +1036,76 @@ class SwaFp8KvRoundtripTest(unittest.TestCase):
                 compaction=None,
             )
 
+    def test_cp_byte_sliced_partial_block_continuation_preserves_prior_slice_and_bounds(self):
+        cp_size = 4
+        entries_per_block = 16
+        num_blocks = 3
+        local_slice_bytes = entries_per_block * HEAD_BYTES // cp_size
+
+        # 1. Read compaction rejects out-of-range block IDs; write compaction drops them safely.
+        oob_slots = torch.tensor([[num_blocks * entries_per_block, 1]], dtype=torch.int64)
+        with self.assertRaisesRegex(ValueError, "block_id out of range"):
+            build_cp_byte_sliced_slot_compaction(
+                oob_slots,
+                full_entries_per_block=entries_per_block,
+                num_blocks=num_blocks,
+                validation_site="test.oob.read",
+                negative_mode="skip_any",
+                gather_lens=torch.tensor([2], dtype=torch.int32),
+            )
+        write_oob = build_cp_byte_sliced_slot_compaction(
+            oob_slots.reshape(-1),
+            full_entries_per_block=entries_per_block,
+            num_blocks=num_blocks,
+            validation_site="test.oob.write",
+            negative_mode="skip_minus_one",
+        )
+        self.assertEqual(write_oob.unique_blocks.tolist(), [0])
+        self.assertEqual(write_oob.compact_slots.tolist(), [-1, 1])
+
+        # 2. Non-aligned partial block continuation preserves first-half tokens & scales.
+        k_first = torch.randn(entries_per_block // 2, HEAD_DIM, dtype=torch.bfloat16, device=self.device)
+        k_second = torch.randn(entries_per_block // 2, HEAD_DIM, dtype=torch.bfloat16, device=self.device)
+        k_full = torch.cat([k_first, k_second], dim=0)
+        slots_first = torch.arange(entries_per_block, entries_per_block + entries_per_block // 2, dtype=torch.int64, device=self.device)
+        slots_second = torch.arange(entries_per_block + entries_per_block // 2, 2 * entries_per_block, dtype=torch.int64, device=self.device)
+        slots_full = torch.cat([slots_first, slots_second], dim=0)
+
+        ref_by_rank = [
+            torch.zeros(num_blocks, local_slice_bytes, dtype=torch.uint8, device=self.device)
+            for _ in range(cp_size)
+        ]
+        inc_by_rank = [
+            torch.zeros(num_blocks, local_slice_bytes, dtype=torch.uint8, device=self.device)
+            for _ in range(cp_size)
+        ]
+        comp_full = build_cp_byte_sliced_slot_compaction(
+            slots_full, entries_per_block, num_blocks, "test.full", "skip_minus_one"
+        )
+        comp_first = build_cp_byte_sliced_slot_compaction(
+            slots_first, entries_per_block, num_blocks, "test.first", "skip_minus_one"
+        )
+        comp_second = build_cp_byte_sliced_slot_compaction(
+            slots_second, entries_per_block, num_blocks, "test.second", "skip_minus_one"
+        )
+        for cp_rank in range(cp_size):
+            quantize_and_insert_k_cache_cp_byte_sliced(
+                k_full, ref_by_rank[cp_rank], slots_full,
+                entries_per_block, cp_rank, cp_size, comp_full,
+            )
+            quantize_and_insert_k_cache_cp_byte_sliced(
+                k_first, inc_by_rank[cp_rank], slots_first,
+                entries_per_block, cp_rank, cp_size, comp_first,
+            )
+            quantize_and_insert_k_cache_cp_byte_sliced(
+                k_second, inc_by_rank[cp_rank], slots_second,
+                entries_per_block, cp_rank, cp_size, comp_second,
+            )
+            self.assertTrue(
+                torch.equal(inc_by_rank[cp_rank], ref_by_rank[cp_rank]),
+                f"CP rank {cp_rank} partial-block continuation corrupted prior slice bytes",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

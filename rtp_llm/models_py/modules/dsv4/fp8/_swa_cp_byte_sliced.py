@@ -25,6 +25,15 @@ def build_cp_byte_sliced_slot_compaction(
 ) -> CPByteSlicedSlotCompaction:
     """Precompute the block compaction used by CP byte-sliced SWA kernels."""
     full_entries_per_block = int(full_entries_per_block)
+    num_blocks = int(num_blocks)
+    if full_entries_per_block <= 0:
+        raise ValueError(
+            f"{validation_site}: full_entries_per_block must be > 0, got {full_entries_per_block}"
+        )
+    if num_blocks < 0:
+        raise ValueError(
+            f"{validation_site}: num_blocks must be >= 0, got {num_blocks}"
+        )
     slots = (
         slot_mapping.reshape(-1)
         .to(dtype=torch.int64, device=slot_mapping.device)
@@ -45,7 +54,15 @@ def build_cp_byte_sliced_slot_compaction(
             int(v) for v in gather_lens_saved.to(device="cpu").tolist()
         )
 
-    valid = slots >= 0
+    max_valid_slot = num_blocks * full_entries_per_block
+    if gather_lens is not None:
+        # Read path already materializes unique_blocks on host below; keep all
+        # non-negative slots so out-of-range block IDs fail explicitly.
+        valid = slots >= 0
+    else:
+        # Write path remains launch-ahead (no host sync); exclude out-of-range
+        # slots so index_select/index_copy_ on k_cache_raw can never fault OOB.
+        valid = (slots >= 0) & (slots < max_valid_slot)
     valid_slots = slots[valid]
     if valid_slots.numel() == 0:
         return CPByteSlicedSlotCompaction(
@@ -68,6 +85,11 @@ def build_cp_byte_sliced_slot_compaction(
         # Only prefix reads consume the contiguous-block fast path. Writers do
         # not need a host copy of GPU metadata and must remain launch-ahead.
         unique_blocks_cpu = unique_blocks.detach().cpu().tolist()
+        if unique_blocks_cpu[0] < 0 or unique_blocks_cpu[-1] >= num_blocks:
+            raise ValueError(
+                f"{validation_site}: block_id out of range [0, {num_blocks}): "
+                f"min={unique_blocks_cpu[0]}, max={unique_blocks_cpu[-1]}"
+            )
         contiguous_block_start = int(unique_blocks_cpu[0])
         if int(unique_blocks_cpu[-1]) - contiguous_block_start + 1 != len(
             unique_blocks_cpu

@@ -304,13 +304,32 @@ def _build_cp_full_state_read_cache(
 
 
 def _cp_sliced_state_read_needed(
-    meta: "CompressorMeta", cp_ctx: Optional[CPContext], raw_disabled: bool
+    meta: "CompressorMeta",
+    cp_ctx: Optional[CPContext],
+    raw_disabled: bool,
+    *,
+    overlap: bool = True,
+    compress_ratio: int = 0,
+    state_tokens_per_block: int = 0,
 ) -> bool:
     if raw_disabled or cp_ctx is None or cp_ctx.cp_size <= 1:
         return False
     if not getattr(cp_ctx, "kv_cache_sharded", False):
         return False
-    return bool(meta.has_prefix)
+    if not bool(meta.has_prefix):
+        return False
+    # Non-overlapping compressors (e.g. HCA with compress_ratio=128) whose
+    # prefix-reuse block alignment (state_tokens_per_block=256/2048) is an
+    # exact multiple of compress_ratio never read positions < seq_start on the
+    # prefill raw path; skip the pointless all_gather of empty state_cache[0].
+    if (
+        not overlap
+        and compress_ratio > 0
+        and state_tokens_per_block > 0
+        and state_tokens_per_block % compress_ratio == 0
+    ):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -854,17 +873,6 @@ class CompressorFP8(PoolBackedModule):
         cos_sin_cache = self._cos_sin_cache
         assert cos_sin_cache is not None
 
-        with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
-            run_save_partial_states(
-                kv_flat,
-                score_flat,
-                self.ape,
-                meta.positions,
-                self._state_pool_3d,
-                meta.state_slots,
-                compress_ratio=self.compress_ratio,
-            )
-
         # Decode path passes seq_start=None: disable the raw branch so the
         # kernel only reads state_cache. seq_start value is then irrelevant.
         # Phase-3a part 4c: when meta carries per-request raw windows, the
@@ -876,9 +884,29 @@ class CompressorFP8(PoolBackedModule):
             and meta.cu_seq_per_req is not None
         )
         raw_disabled = (seq_start is None) and not use_varlen_raw
+
+        if raw_disabled:
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
+
         state_cache_for_read = self._state_pool_3d
         state_block_table_for_read = self._state_block_table
-        if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
+        if _cp_sliced_state_read_needed(
+            meta,
+            self._cp_ctx,
+            raw_disabled,
+            overlap=self.overlap,
+            compress_ratio=self.compress_ratio,
+            state_tokens_per_block=self._state_tokens_per_block,
+        ):
             with record_function_range(
                 "dsv4.fp8.compressor.launch.cp_gather_state_read_cache"
             ):
@@ -924,6 +952,18 @@ class CompressorFP8(PoolBackedModule):
                 cu_seq_per_req=meta.cu_seq_per_req if use_varlen_raw else None,
                 state_tokens_per_block=self._state_tokens_per_block,
             )
+
+        if not raw_disabled:
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
 
     # ----------------------------------------------------------------------
     # Overlap orchestration: split-phase prefill (start / finish).

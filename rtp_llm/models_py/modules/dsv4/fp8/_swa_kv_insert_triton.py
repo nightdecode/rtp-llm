@@ -268,6 +268,12 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
         dtype=torch.uint8,
         device=k_cache_raw.device,
     )
+    # Pre-seed this rank's existing local slice so partial / non-2048-aligned
+    # continuation writes preserve previously cached token data and scales
+    # instead of overwriting them with zeros.
+    full_raw[:, slice_start:slice_end].copy_(
+        k_cache_raw.index_select(0, unique_blocks)
+    )
     full_view = full_raw.as_strided(
         (int(unique_blocks.numel()), full_entries_per_block, 584),
         (full_stride_bytes, 584, 1),
