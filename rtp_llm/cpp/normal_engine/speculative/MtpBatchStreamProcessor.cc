@@ -383,7 +383,7 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
             }
             auto position_bases =
                 torch::cat(base_positions, 0).reshape({static_cast<int64_t>(all_streams.size()), factor});
-            model_input.combo_position_ids = expandDSparkPositionIds(position_bases, target_width);
+            model_input.combo_position_ids = mtp::expandDSparkPositionIds(position_bases, target_width);
             return;
         }
     }
@@ -1044,7 +1044,9 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
 
 absl::StatusOr<GptModelInputs> MtpBatchStreamProcessor::gatherDecodeModelInput(const StreamGroups& stream_groups,
                                                                                TensorHolder&       host_holder) const {
-    auto model_input = NormalBatchStreamProcessor::gatherModelInput(stream_groups, host_holder);
+    // This processor publishes both page tables below, after choosing device
+    // snapshots versus host rows. Other gather callers retain eager publication.
+    auto model_input = model_input_gatherer_->gather(stream_groups, host_holder, /*defer_page_tables=*/true);
 
     RTP_LLM_CHECK(model_input.ok());
 
@@ -1144,6 +1146,10 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     }
 
     if (buckets.empty()) {
+        if (model_input.combo_tokens.defined() && model_input.combo_tokens.is_cuda()) {
+            model_input.kv_cache_block_id        = toCudaInt32(model_input.kv_cache_block_id, host_holder);
+            model_input.kv_cache_kernel_block_id = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
+        }
         return;
     }
 
@@ -1850,7 +1856,7 @@ void MtpBatchStreamProcessor::prepareOneStepSpecDecodeModelInput(const StreamGro
     }
 
     if (gatherMtpDecodeModelInputFromDeviceState(stream_groups, model_input, host_holder)) {
-        expandTargetVerifyPositionIds(stream_groups, model_input, &host_holder);
+        expandTargetVerifyPositionIds(stream_groups, model_input, torch::Tensor(), 0, &host_holder);
         return;
     }
 
@@ -1875,7 +1881,7 @@ void MtpBatchStreamProcessor::prepareOneStepSpecDecodeModelInput(const StreamGro
         propose_slices.push_back(toCudaInt32(propose, host_holder));
     }
 
-    expandTargetVerifyPositionIds(stream_groups, model_input, &host_holder);
+    expandTargetVerifyPositionIds(stream_groups, model_input, torch::Tensor(), 0, &host_holder);
     auto target_last_gpu = torch::cat(target_last_slices, 0).to(torch::kInt32);
     auto propose_gpu     = torch::cat(propose_slices, 0).to(torch::kInt32);
 

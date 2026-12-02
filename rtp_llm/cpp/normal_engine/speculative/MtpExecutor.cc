@@ -1234,7 +1234,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    if (!alignment_only && !model_input.is_fake_stream && !warm_up_) {
+    if (!model_input.is_fake_stream && !warm_up_) {
         metrics_collector.report_sp_on_main = true;
     }
 

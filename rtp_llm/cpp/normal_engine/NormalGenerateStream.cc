@@ -246,7 +246,7 @@ bool NormalGenerateStream::canDeferTerminalOutput(const StreamUpdateInfo& update
 
 AuxInfo NormalGenerateStream::prepareAuxInfo(size_t output_len) const {
     AuxInfo aux;
-    aux.iter_count = iter_count_;
+    aux.iter_count = committed_iter_count_;
     if (!generate_input_->generate_config->aux_info) {
         return aux;
     }
@@ -484,7 +484,7 @@ GenerateOutputs NormalGenerateStream::prepareFrontendMetricOutput() {
         GenerateOutput generate_output;
         generate_output.finished = false;
         if (generate_input_->generate_config->aux_info) {
-            generate_output.aux_info.iter_count   = iter_count_;
+            generate_output.aux_info.iter_count   = committed_iter_count_;
             generate_output.aux_info.cost_time_us = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
             generate_output.aux_info.first_token_cost_time_us = complete_token_ids_->firstTokenLatencyUs();
             generate_output.aux_info.wait_time_us             = wait_time_us_;
@@ -734,7 +734,7 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
     const auto role = resourceContext().role_type;
     const bool pd_sep_first_token = queryPdSep()
         && (role == RoleType::PREFILL
-            || (role == RoleType::DECODE && !update_info.update_remote_generate && iter_count_ == 1));
+            || (role == RoleType::DECODE && !update_info.update_remote_generate && committed_iter_count_ == 1));
     const auto& config               = *generateConfig();
     const bool  selected_logits_step = role == RoleType::DECODE && queryPdSep() && config.aux_info
                                       && config.return_logits && config.logits_index

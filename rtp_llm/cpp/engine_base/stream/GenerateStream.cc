@@ -437,16 +437,6 @@ bool GenerateStream::tryMarkDeferredRelease() {
     return false;
 }
 
-bool GenerateStream::deferResourceReleaseIfBusy() {
-    // The last worker takes this same mutex before observing defer_release.
-    std::lock_guard<std::mutex> lock(async_bookkeeping_->mu);
-    if (!hasPendingAsyncBookkeeping()) {
-        return false;
-    }
-    markDeferredRelease();
-    return true;
-}
-
 bool GenerateStream::isDeferredReleasePending() const {
     std::lock_guard<std::mutex> lk(async_bookkeeping_->mu);
     return async_bookkeeping_->defer_release;
@@ -1207,11 +1197,11 @@ bool GenerateStream::reportUpdateErrorWithoutLock(const std::optional<ErrorInfo>
 bool GenerateStream::prepareUpdateWithoutLock(const std::optional<ErrorInfo>& error_info, bool force_update_info) {
     const bool middle_chunk = isMiddleChunk();
     // Forced terminal updates may publish output, but must not advance a chunk.
-    // Treat pending GenerateDone (excluding PD-sep NeedRemoteGenerate handoff)
+    // Treat pending GenerateDone (excluding PD-sep PrefillHandoffReady handoff)
     // as terminal so overlapped async updates—whether tokens or verify errors—
     // cannot overwrite an already-linearized completion before moveToNext().
     const bool terminal_pending = getStatus() == StreamState::RUNNING && hasEventWithoutLock(StreamEvents::GenerateDone)
-                                  && !hasEventWithoutLock(StreamEvents::NeedRemoteGenerate);
+                                  && !hasEventWithoutLock(StreamEvents::PrefillHandoffReady);
     if ((hasErrorWithoutLock() || isFinished() || terminal_pending) && (!force_update_info || middle_chunk)) {
         return false;
     }
