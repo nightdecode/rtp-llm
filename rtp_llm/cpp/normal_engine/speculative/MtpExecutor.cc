@@ -3838,22 +3838,28 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         }
     }
 
-    // 4. Assign per-stream views (narrow is metadata-only, no kernel launch)
+    // 4. Assign per-stream views using a single as_strided dispatch (avoiding narrow -> slice -> as_strided hops)
+    auto narrow_view = [](const torch::Tensor& tensor, int64_t dim, int64_t start, int64_t length) {
+        c10::SmallVector<int64_t, 4> sizes(tensor.sizes().begin(), tensor.sizes().end());
+        sizes[dim] = length;
+        return tensor.as_strided(sizes, tensor.strides(), tensor.storage_offset() + start * tensor.stride(dim));
+    };
     int64_t probs_batch_off = 0;
     int64_t idx             = 0;
     for (auto& stream : all_streams) {
         GenerateStream::MtpAsyncDeviceState state;
-        state.accept_len_gpu    = accept_len_gpu_all.narrow(0, idx, 1);
-        state.accept_tokens_gpu = accept_tokens_gpu_all.narrow(0, idx, 1);
+        state.accept_len_gpu    = narrow_view(accept_len_gpu_all, 0, idx, 1);
+        state.accept_tokens_gpu = narrow_view(accept_tokens_gpu_all, 0, idx, 1);
         state.propose_tokens_gpu =
-            propose_tokens_gpu_all.defined() ? propose_tokens_gpu_all.narrow(0, idx, 1) : torch::Tensor();
-        state.next_seq_len_gpu = next_seq_len_all.narrow(0, idx, 1);
+            propose_tokens_gpu_all.defined() ? narrow_view(propose_tokens_gpu_all, 0, idx, 1) : torch::Tensor();
+        state.next_seq_len_gpu = narrow_view(next_seq_len_all, 0, idx, 1);
         state.next_position_ids_gpu =
-            next_position_ids_all.defined() ? next_position_ids_all.narrow(0, idx, 1) : torch::Tensor();
+            next_position_ids_all.defined() ? narrow_view(next_position_ids_all, 0, idx, 1) : torch::Tensor();
         state.next_kv_cache_block_id_gpu =
-            next_kv_cache_block_id.defined() ? next_kv_cache_block_id.narrow(1, idx, 1) : torch::Tensor();
-        state.next_kv_cache_kernel_block_id_gpu =
-            next_kv_cache_kernel_block_id.defined() ? next_kv_cache_kernel_block_id.narrow(1, idx, 1) : torch::Tensor();
+            next_kv_cache_block_id.defined() ? narrow_view(next_kv_cache_block_id, 1, idx, 1) : torch::Tensor();
+        state.next_kv_cache_kernel_block_id_gpu = next_kv_cache_kernel_block_id.defined() ?
+                                                      narrow_view(next_kv_cache_kernel_block_id, 1, idx, 1) :
+                                                      torch::Tensor();
         if (!is_linear_attention_model_ && state.next_kv_cache_block_id_gpu.defined() && cache_manager_ != nullptr
             && stream->curBlocksNum() > 0) {
             int64_t     max_phys_width = 0;
@@ -3868,9 +3874,10 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             state.next_kv_cache_physical_blocks = max_phys_width;
             state.next_kv_cache_kernel_blocks   = max_kern_width;
         }
-        state.last_hidden_states_gpu = last_hidden_all.defined() ? last_hidden_all.narrow(0, idx, 1) : torch::Tensor();
-        const auto& topk             = draft_prefill_output.model_output.mtp_indexer_topk;
-        state.mtp_indexer_topk_gpu   = topk.defined() ? topk.narrow(0, idx, 1) : torch::Tensor();
+        state.last_hidden_states_gpu =
+            last_hidden_all.defined() ? narrow_view(last_hidden_all, 0, idx, 1) : torch::Tensor();
+        const auto& topk           = draft_prefill_output.model_output.mtp_indexer_topk;
+        state.mtp_indexer_topk_gpu = topk.defined() ? narrow_view(topk, 0, idx, 1) : torch::Tensor();
 
         const bool is_single_seq = stream->maxBatchSize() == 1 && !stream->hasNumBeams();
         state.async_decode_state_ready =
@@ -3880,7 +3887,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
         const auto next_batch_size = is_single_seq ? 1 : stream->nextBatchSize();
         if (draft_probs_all.defined() && next_batch_size > 0) {
-            state.draft_all_probs_gpu = draft_probs_all.narrow(0, probs_batch_off, next_batch_size);
+            state.draft_all_probs_gpu = narrow_view(draft_probs_all, 0, probs_batch_off, next_batch_size);
         }
 
         const auto previous_state = stream->getMtpAsyncDeviceState();
