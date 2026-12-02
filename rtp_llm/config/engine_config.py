@@ -70,6 +70,7 @@ class EngineConfig:
     grammar_config: GrammarConfig
     load_config: LoadConfig
     collective_config: CollectiveConfig = field(default_factory=CollectiveConfig)
+    engine_cpu_id: int = -1
 
     def to_string(self) -> str:
         """Return a formatted string representation of EngineConfig for debugging.
@@ -241,6 +242,7 @@ class EngineConfig:
             grammar_config=grammar_config,
             load_config=load_config,
             collective_config=collective_config,
+            engine_cpu_id=getattr(py_env_configs, "engine_cpu_id", -1),
         )
 
         # Legacy default: the decode running-batch cap follows concurrency_limit.

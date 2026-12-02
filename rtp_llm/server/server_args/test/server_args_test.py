@@ -453,6 +453,20 @@ class KVCacheControlArgumentsTest(TestCase):
             )
 
 
+class EngineCpuAffinityArgumentsTest(TestCase):
+    def test_opt_in_and_cli_overrides_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(server_args.setup_args([]).engine_cpu_affinity, "off")
+            configs = server_args.setup_args(["--engine_cpu_affinity", "auto"])
+            self.assertEqual(configs.engine_cpu_affinity, "auto")
+        with patch.dict(os.environ, {"ENGINE_CPU_AFFINITY": "auto"}, clear=True):
+            self.assertEqual(server_args.setup_args([]).engine_cpu_affinity, "auto")
+            configs = server_args.setup_args(["--engine_cpu_affinity", "off"])
+            self.assertEqual(configs.engine_cpu_affinity, "off")
+
+
 class CacheConfigArgumentsTest(TestCase):
     def test_pool_block_weights_default_env_and_cli_precedence(self):
         from_env = '{"full":8,"linear":1}'
