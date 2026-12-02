@@ -97,9 +97,10 @@ public:
               const std::string&,
               uint32_t,
               uint32_t,
-              uint32_t = 1000,
-              int      = 1,
-              int      = 0) override {
+              uint32_t                          = 1000,
+              int                               = 1,
+              int                               = 0,
+              std::shared_ptr<CacheLoadControl> = nullptr) override {
         bool ok = true;
         for (const auto& [key, block] : request_block_buffer->getBlocks()) {
             auto it = stored_blocks_.find(key);
@@ -128,12 +129,22 @@ public:
                 int64_t                                                 timeout_ms,
                 LoadContext::CheckCancelFunc                            check_cancel_func,
                 int                                                     partition_count,
-                int                                                     partition_id) override {
+                int                                                     partition_id,
+                int64_t                                                 connect_retries = 0,
+                std::shared_ptr<std::atomic_bool>                       request_stopped = nullptr) override {
         load_buffer_requests_.insert(
             load_buffer_requests_.end(), request_block_buffers.begin(), request_block_buffers.end());
         auto context = std::make_shared<LoadContext>(shared_from_this(), false);
-        context->load(
-            request_block_buffers, ip, port, rdma_port, timeout_ms, check_cancel_func, partition_count, partition_id);
+        context->load(request_block_buffers,
+                      ip,
+                      port,
+                      rdma_port,
+                      timeout_ms,
+                      check_cancel_func,
+                      partition_count,
+                      partition_id,
+                      connect_retries,
+                      std::move(request_stopped));
         return context;
     }
 

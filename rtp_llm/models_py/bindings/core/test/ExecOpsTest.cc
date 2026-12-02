@@ -72,7 +72,8 @@ public:
               uint32_t,
               uint32_t,
               int,
-              int) override {
+              int,
+              std::shared_ptr<rtp_llm::CacheLoadControl> = nullptr) override {
         callback(load_success, load_error);
     }
 
@@ -83,7 +84,9 @@ public:
                                                       int64_t,
                                                       rtp_llm::LoadContext::CheckCancelFunc,
                                                       int,
-                                                      int) override {
+                                                      int,
+                                                      int64_t                           = 0,
+                                                      std::shared_ptr<std::atomic_bool> = nullptr) override {
         return nullptr;
     }
 
@@ -128,7 +131,7 @@ static torch_ext::PyCacheStoreInputs makePyCacheStoreInputs(size_t tokens_per_bl
     torch_ext::PyCacheStoreInputs inputs;
     inputs.input_lengths_host    = torch::tensor({static_cast<int32_t>(tokens_per_block * block_num)}, torch::kInt32);
     inputs.prefix_lengths_host   = torch::tensor({0}, torch::kInt32);
-    inputs.publish_start_tokens   = torch::tensor({0}, torch::kInt32);
+    inputs.publish_start_tokens  = torch::tensor({0}, torch::kInt32);
     inputs.host_kv_cache_offset  = torch::arange(static_cast<int64_t>(block_num), torch::kInt32).reshape({1, -1});
     inputs.request_id            = torch::tensor({int64_t(42)}, torch::kInt64);
     inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
@@ -445,23 +448,30 @@ TEST_F(ExecOpsTest, testRuntimeApplyPackedMaskLogitsCopiesBackToNonContiguousInp
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStorePublishesOnlyCurrentGroupBlockPerRequest) {
-    auto store = std::make_shared<MockCacheStore>();
-    auto inputs = makePyCacheStoreInputs(/*base tokens per block=*/2, /*key count=*/4);
-    inputs.input_lengths_host = torch::tensor({2, 1}, torch::kInt32);
-    inputs.prefix_lengths_host = torch::tensor({2, 6}, torch::kInt32);
+    auto store                  = std::make_shared<MockCacheStore>();
+    auto inputs                 = makePyCacheStoreInputs(/*base tokens per block=*/2, /*key count=*/4);
+    inputs.input_lengths_host   = torch::tensor({2, 1}, torch::kInt32);
+    inputs.prefix_lengths_host  = torch::tensor({2, 6}, torch::kInt32);
     inputs.publish_start_tokens = makeNonContiguousVector(torch::tensor({0, 6}, torch::kInt32), /*gap_value=*/0);
     ASSERT_FALSE(inputs.publish_start_tokens.is_contiguous());
-    inputs.host_kv_cache_offset = torch::tensor({{0, 1}, {0, 1}}, torch::kInt32);
-    inputs.request_id = torch::tensor({int64_t(42), int64_t(43)}, torch::kInt64);
+    inputs.host_kv_cache_offset  = torch::tensor({{0, 1}, {0, 1}}, torch::kInt32);
+    inputs.request_id            = torch::tensor({int64_t(42), int64_t(43)}, torch::kInt64);
     inputs.request_pd_separation = torch::tensor({true, true}, torch::kBool);
-    inputs.cache_keys = torch::tensor({{100, 101, 102, 103}, {200, 201, 202, 203}}, torch::kInt64);
-    auto config = makeCacheConfig(/*group tokens per block=*/4, 64, 0, 2, "default", 0,
-                                  defaultCacheGroupPolicy(CacheGroupType::FULL), false, true);
-    config.seq_size_per_block = 2;
+    inputs.cache_keys            = torch::tensor({{100, 101, 102, 103}, {200, 201, 202, 203}}, torch::kInt64);
+    auto config                  = makeCacheConfig(/*group tokens per block=*/4,
+                                  64,
+                                  0,
+                                  2,
+                                  "default",
+                                  0,
+                                  defaultCacheGroupPolicy(CacheGroupType::FULL),
+                                  false,
+                                  true);
+    config.seq_size_per_block    = 2;
     torch_ext::LayerKVCache layer;
     layer.kv_cache_base = torch::zeros({2, 64}, torch::kUInt8);
-    layer.layer_id = 0;
-    layer.tag = "default";
+    layer.layer_id      = 0;
+    layer.tag           = "default";
     runtimeWriteCacheStore(inputs, layer, config, store, 0, 0, 1, nullptr);
     ASSERT_EQ(store->records.size(), 2u);
     EXPECT_EQ(store->records[0].block_count, 1u);
@@ -505,9 +515,9 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsUndefinedRequestId) {
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreRejectsMissingPublishStartTokens) {
-    auto inputs = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/1);
-    inputs.publish_start_tokens = torch::Tensor();
-    auto config = makeCacheConfig(/*tokens_per_block=*/2, /*physical_kv_stride=*/64, 0, 1);
+    auto inputs                    = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/1);
+    inputs.publish_start_tokens    = torch::Tensor();
+    auto                    config = makeCacheConfig(/*tokens_per_block=*/2, /*physical_kv_stride=*/64, 0, 1);
     torch_ext::LayerKVCache layer_cache;
     layer_cache.kv_cache_base      = torch::zeros({1, 64}, torch::kUInt8);
     layer_cache.seq_size_per_block = 2;
@@ -735,10 +745,10 @@ TEST_F(ExecOpsTest, testWriteCacheStoreMhaKernelViewKeepsExplicitKvAndScaleStrid
         {static_cast<int64_t>(physical_block_num), 2, 1, static_cast<int64_t>(physical_tokens_per_block), 4},
         torch::kUInt8);
     auto kernel_kv      = physical_kv.reshape({static_cast<int64_t>(physical_block_num * kernel_blocks_per_physical),
-                                          2,
-                                          1,
-                                          static_cast<int64_t>(kernel_tokens_per_block),
-                                          4});
+                                               2,
+                                               1,
+                                               static_cast<int64_t>(kernel_tokens_per_block),
+                                               4});
     auto physical_scale = torch::zeros({static_cast<int64_t>(physical_block_num), 32}, torch::kUInt8);
     auto kernel_scale =
         physical_scale.reshape({static_cast<int64_t>(physical_block_num * kernel_blocks_per_physical), 8});
@@ -1247,7 +1257,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpRoundRobinIgnoresPaddedBatchKeys) {
     torch_ext::PyCacheStoreInputs inputs;
     inputs.input_lengths_host    = torch::tensor({8, 20}, torch::kInt32);
     inputs.prefix_lengths_host   = torch::tensor({0, 0}, torch::kInt32);
-    inputs.publish_start_tokens   = torch::tensor({0, 0}, torch::kInt32);
+    inputs.publish_start_tokens  = torch::tensor({0, 0}, torch::kInt32);
     inputs.host_kv_cache_offset  = torch::tensor({{0, 1, 2}, {0, 1, 2}}, torch::kInt32);
     inputs.request_id            = torch::tensor({int64_t(42), int64_t(43)}, torch::kInt64);
     inputs.request_pd_separation = torch::tensor({true, true}, torch::kBool);
@@ -1750,7 +1760,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreReadsNonContiguousHostMetadata) {
     auto inputs                  = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/1);
     inputs.input_lengths_host    = torch::tensor({2, 2}, torch::kInt32);
     inputs.prefix_lengths_host   = torch::tensor({0, 0}, torch::kInt32);
-    inputs.publish_start_tokens   = torch::tensor({0, 0}, torch::kInt32);
+    inputs.publish_start_tokens  = torch::tensor({0, 0}, torch::kInt32);
     inputs.host_kv_cache_offset  = torch::tensor({{0}, {1}}, torch::kInt32);
     inputs.request_id            = torch::tensor({int64_t(42), int64_t(43)}, torch::kInt64);
     inputs.request_pd_separation = torch::tensor({true, true}, torch::kBool);

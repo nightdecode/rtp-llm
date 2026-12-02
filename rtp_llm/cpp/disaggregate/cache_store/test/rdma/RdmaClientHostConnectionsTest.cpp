@@ -1,9 +1,12 @@
 #include "gtest/gtest.h"
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <thread>
 
 #include "rtp_llm/cpp/disaggregate/cache_store/rdma/RdmaClientHostConnections.h"
-#include "rtp_llm/cpp/disaggregate/cache_store/test/CacheStoreTestBase.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/test/test_util/MockMemoryUtil.h"
 #include "aios/network/rdma/accl/unittest/mock/MockXConnection.h"
 #include "aios/network/rdma/accl/unittest/mock/MockXClientTransport.h"
 #include "aios/network/accl-barex/include/accl/barex/highlevel/xtransport_config.h"
@@ -14,48 +17,11 @@ using namespace testing;
 
 namespace rtp_llm {
 
-class RdmaClientHostConnectionsTest: public CacheStoreTestBase {
+// Pool tests use mock transports and do not initialize CUDA or NICs.
+class RdmaClientHostConnectionsTest: public ::testing::Test {
 protected:
-    void expectRecycleDuringConnectWait(size_t connection_count) {
-        auto host_connections =
-            std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 1);
-        auto mock_transport = new ::accl::barex::MockXClientTransport;
-        std::shared_ptr<::accl::barex::XClientTransport> transport(mock_transport);
-        for (size_t i = 0; i < connection_count; ++i) {
-            auto mock_connection = new ::accl::barex::MockXConnection;
-            std::shared_ptr<::accl::barex::XConnection> connection(mock_connection);
-            EXPECT_CALL(*mock_connection, Close()).Times(1);
-            host_connections->connectSuccess(connection);
-        }
-        auto borrowed = host_connections->getConnection(transport);
-        ASSERT_NE(nullptr, borrowed);
-        ASSERT_EQ(connection_count, borrowed->getConnectionsCount());
-
-        // Return a busy group only after the next borrower starts connecting.
-        int calls = 0;
-        EXPECT_CALL(*mock_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _))
-            .Times(2)
-            .WillRepeatedly(InvokeWithoutArgs([&]() {
-                if (++calls == 2) {
-                    host_connections->recycleConnection(borrowed);
-                }
-            }));
-        auto reused = host_connections->getConnection(transport);
-        ASSERT_NE(nullptr, reused);
-        EXPECT_EQ(borrowed->getAllConnections(), reused->getAllConnections());
-        EXPECT_TRUE(host_connections->available_connections_.empty());
-        EXPECT_TRUE(host_connections->newly_connections_.empty());
-        EXPECT_EQ(connection_count, host_connections->busy_connections_.size());
-    }
+    std::shared_ptr<MemoryUtil> memory_util_ = std::make_shared<MockMemoryUtil>(nullptr);
 };
-
-TEST_F(RdmaClientHostConnectionsTest, testRecycleFullGroupDuringConnectWait) {
-    expectRecycleDuringConnectWait(2);
-}
-
-TEST_F(RdmaClientHostConnectionsTest, testRecyclePartialGroupDuringConnectWait) {
-    expectRecycleDuringConnectWait(1);
-}
 
 TEST_F(RdmaClientHostConnectionsTest, testConnectSuccessOrFailed) {
     ASSERT_TRUE(memory_util_ != nullptr);
@@ -81,8 +47,7 @@ TEST_F(RdmaClientHostConnectionsTest, testConnectSuccessOrFailed_Busy) {
 
     auto                                             mock_xclient_transport = new ::accl::barex::MockXClientTransport;
     std::shared_ptr<::accl::barex::XClientTransport> xclient_transport(mock_xclient_transport);
-    EXPECT_CALL(*mock_xclient_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _))
-        .Times(0);
+    EXPECT_CALL(*mock_xclient_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _)).Times(0);
 
     auto host_connections = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345);
 
@@ -113,8 +78,7 @@ TEST_F(RdmaClientHostConnectionsTest, testConnectSuccessOrFailed_Available) {
 
     auto                                             mock_xclient_transport = new ::accl::barex::MockXClientTransport;
     std::shared_ptr<::accl::barex::XClientTransport> xclient_transport(mock_xclient_transport);
-    EXPECT_CALL(*mock_xclient_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _))
-        .Times(0);
+    EXPECT_CALL(*mock_xclient_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _)).Times(0);
 
     auto host_connections = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345);
 
@@ -260,8 +224,7 @@ TEST_F(RdmaClientHostConnectionsTest, testGetConnections_connectTimeout) {
 TEST_F(RdmaClientHostConnectionsTest, testReuseLateConnectionsWithoutReconnect) {
     ASSERT_TRUE(memory_util_ != nullptr);
 
-    auto host_connections =
-        std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 1);
+    auto host_connections = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 1);
 
     auto                                             mock_xclient_transport = new ::accl::barex::MockXClientTransport;
     std::shared_ptr<::accl::barex::XClientTransport> xclient_transport(mock_xclient_transport);
@@ -293,8 +256,7 @@ TEST_F(RdmaClientHostConnectionsTest, testReuseLateConnectionsWithoutReconnect) 
 TEST_F(RdmaClientHostConnectionsTest, testReusePartialLateConnectionsWithoutReconnect) {
     ASSERT_TRUE(memory_util_ != nullptr);
 
-    auto host_connections =
-        std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 1);
+    auto host_connections       = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 1);
     auto mock_xclient_transport = new ::accl::barex::MockXClientTransport;
     std::shared_ptr<::accl::barex::XClientTransport> xclient_transport(mock_xclient_transport);
     EXPECT_CALL(*mock_xclient_transport, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _))
@@ -303,7 +265,7 @@ TEST_F(RdmaClientHostConnectionsTest, testReusePartialLateConnectionsWithoutReco
 
     ASSERT_TRUE(host_connections->getConnection(xclient_transport) == nullptr);
 
-    auto mock_connection = new ::accl::barex::MockXConnection();
+    auto                                        mock_connection = new ::accl::barex::MockXConnection();
     std::shared_ptr<::accl::barex::XConnection> connection(mock_connection);
     host_connections->connectSuccess(connection);
 
@@ -398,6 +360,146 @@ TEST_F(RdmaClientHostConnectionsTest, testDestroyConnections) {
         .WillRepeatedly(Return());
     auto rdma_connection2 = host_connections->getConnection(xclient_transport);
     ASSERT_TRUE(rdma_connection2 == nullptr);
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testConcurrentColdRequestsSerializePoolGrowth) {
+    auto               pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 2000);
+    auto               client = std::make_shared<::accl::barex::MockXClientTransport>();
+    std::atomic<int>   connect_calls{0};
+    std::promise<void> first_group_started;
+    std::mutex         callback_mutex;
+    std::vector<std::shared_ptr<::accl::barex::XConnection>> first_group;
+    EXPECT_CALL(*client, Connect(::accl::barex::TCP_V4, "1.2.3.4", 12345, _))
+        .WillRepeatedly(Invoke([&](auto, const auto&, auto, const auto&) {
+            std::lock_guard<std::mutex> callback_lock(callback_mutex);
+            auto                        connection = std::make_shared<NiceMock<::accl::barex::MockXConnection>>();
+            const int                   call       = ++connect_calls;
+            if (call <= 2) {
+                first_group.push_back(connection);
+                if (call == 2) {
+                    first_group_started.set_value();
+                }
+            } else {
+                pool->connectSuccess(connection);
+            }
+        }));
+    std::promise<void>             start;
+    auto                           start_signal = start.get_future().share();
+    std::atomic<int>               entered{0};
+    std::vector<std::future<bool>> results;
+    for (int i = 0; i < 16; ++i) {
+        results.push_back(std::async(std::launch::async, [&] {
+            start_signal.wait();
+            ++entered;
+            auto       connection = pool->getConnection(client);
+            const bool valid      = connection && connection->getConnectionsCount() == 2;
+            pool->recycleConnection(connection);
+            return valid;
+        }));
+    }
+    start.set_value();
+    first_group_started.get_future().wait();
+    while (entered != 16) {
+        std::this_thread::yield();
+    }
+    // Hold the first handshake open while all callers contend for the cold pool.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(2, connect_calls.load());
+    for (const auto& connection : first_group) {
+        pool->connectSuccess(connection);
+    }
+    for (auto& result : results) {
+        EXPECT_TRUE(result.get());
+    }
+    EXPECT_TRUE(pool->busy_connections_.empty());
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testQueuedRequestReusesRecycledConnection) {
+    auto pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 500);
+    auto client = std::make_shared<::accl::barex::MockXClientTransport>();
+    EXPECT_CALL(*client, Connect(_, _, _, _)).Times(0);
+    auto first  = std::make_shared<NiceMock<::accl::barex::MockXConnection>>();
+    auto second = std::make_shared<NiceMock<::accl::barex::MockXConnection>>();
+    pool->connectSuccess(first);
+    pool->connectSuccess(second);
+    auto                               busy = pool->getConnection(client);
+    std::unique_lock<std::timed_mutex> expanding(pool->connect_mutex_);
+    auto result = std::async(std::launch::async, [&] { return pool->getConnection(client); });
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(20)));
+    pool->recycleConnection(busy);
+    expanding.unlock();
+    auto reused = result.get();
+    ASSERT_NE(nullptr, reused);
+    EXPECT_EQ(2, reused->getConnectionsCount());
+    pool->recycleConnection(reused);
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testWaitingForPoolGrowthHonorsDeadline) {
+    auto pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 40);
+    auto client = std::make_shared<::accl::barex::MockXClientTransport>();
+    EXPECT_CALL(*client, Connect(_, _, _, _)).Times(0);
+    std::unique_lock<std::timed_mutex> expanding(pool->connect_mutex_);
+    auto       result = std::async(std::launch::async, [&] { return pool->getConnection(client); });
+    const auto status = result.wait_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(std::future_status::ready, status);
+    expanding.unlock();
+    EXPECT_EQ(nullptr, result.get());
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testExpiredWaiterCannotStealPendingExpansionQps) {
+    auto pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 40);
+    auto client = std::make_shared<::accl::barex::MockXClientTransport>();
+    EXPECT_CALL(*client, Connect(_, _, _, _)).Times(0);
+    std::unique_lock<std::timed_mutex> expanding(pool->connect_mutex_);
+    pool->connectSuccess(std::make_shared<NiceMock<::accl::barex::MockXConnection>>());
+    pool->connectSuccess(std::make_shared<NiceMock<::accl::barex::MockXConnection>>());
+    auto waiter = std::async(std::launch::async, [&] { return pool->getConnection(client); });
+    EXPECT_EQ(nullptr, waiter.get());
+    EXPECT_EQ(2, pool->newly_connections_.size());
+    expanding.unlock();
+    auto connection = pool->getConnection(client);
+    ASSERT_NE(nullptr, connection);
+    EXPECT_EQ(2, connection->getConnectionsCount());
+    pool->recycleConnection(connection);
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testExplicitFillStillGrowsPool) {
+    auto pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345);
+    auto client = std::make_shared<::accl::barex::MockXClientTransport>();
+    EXPECT_CALL(*client, Connect(_, _, _, _)).Times(6).WillRepeatedly(Invoke([&](auto, const auto&, auto, const auto&) {
+        pool->connectSuccess(std::make_shared<NiceMock<::accl::barex::MockXConnection>>());
+    }));
+    EXPECT_TRUE(pool->fillConnectionPool(client, 3));
+    EXPECT_EQ(6, pool->getAvailableConnectionCount());
+}
+
+TEST_F(RdmaClientHostConnectionsTest, testLateCallerCannotStealQpsFromPoolExpansion) {
+    auto               pool   = std::make_shared<RdmaClientHostConnections>(memory_util_, "1.2.3.4", 12345, 2, 200);
+    auto               client = std::make_shared<::accl::barex::MockXClientTransport>();
+    std::promise<void> connected;
+    std::promise<void> finish_connect;
+    auto               finish = finish_connect.get_future().share();
+    std::atomic<int>   calls{0};
+    EXPECT_CALL(*client, Connect(_, _, _, _)).WillRepeatedly(Invoke([&](auto, const auto&, auto, const auto&) {
+        pool->connectSuccess(std::make_shared<NiceMock<::accl::barex::MockXConnection>>());
+        if (++calls == 2) {
+            connected.set_value();
+            finish.wait();
+        }
+    }));
+    auto owner = std::async(std::launch::async, [&] { return pool->getConnection(client); });
+    connected.get_future().wait();
+    // QPs are ready, but their creator has not finished Connect. A new caller
+    // must not steal them and strand the creator holding the expansion lock.
+    auto late = std::async(std::launch::async, [&] { return pool->getConnection(client); });
+    EXPECT_EQ(std::future_status::timeout, late.wait_for(std::chrono::milliseconds(20)));
+    finish_connect.set_value();
+    auto first = owner.get();
+    EXPECT_NE(nullptr, first);
+    pool->recycleConnection(first);
+    auto second = late.get();
+    EXPECT_NE(nullptr, second);
+    pool->recycleConnection(second);
 }
 
 }  // namespace rtp_llm
