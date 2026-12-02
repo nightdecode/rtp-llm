@@ -25,12 +25,12 @@ namespace {
 //   12-bit FP16 coarse radix histogram + exact 32-bit tie refinement (in-SMEM
 //   if ties <= 2048, streaming otherwise). Plain atomicAdd (avoids M890P
 //   __match_any_sync serialization overhead).
-// - Static SMEM: ~34.5 KiB (<= 48 KiB default smem), 512 threads/block (16 warps).
-constexpr uint32_t kBlockSize  = 512;
-constexpr uint32_t kNumWarps   = kBlockSize / 32;  // 16 warps
-constexpr uint32_t kMaxCand    = 4096;             // 4096 * 8B = 32 KiB
+// - Static SMEM: ~23.4 KiB (<= 24 KiB -> 2 CTAs/SM on M890P!), 256 threads/block.
+constexpr uint32_t kBlockSize  = 256;
+constexpr uint32_t kNumWarps   = kBlockSize / 32;  // 8 warps
+constexpr uint32_t kMaxCand    = 2688;             // 2688 * 8B = 21.5 KiB
 constexpr uint32_t kHistBins   = 4096;             // 16 KiB (unioned with fast path)
-constexpr uint32_t kMaxTies    = 2048;             // 16 KiB (unioned with fast path)
+constexpr uint32_t kMaxTies    = 896;              //  7 KiB (unioned with fast path)
 constexpr uint32_t kNumProbes  = 16;
 
 __device__ __forceinline__ uint32_t fp32ToOrderedU32(float x) {
@@ -624,8 +624,8 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
                 const float var   = fmaxf(tot_sum2 * inv_n - mean * mean, 0.0f);
                 const float std_v = sqrtf(var);
                 if (std_v > 1.0e-5f) {
-                    // Target ~2.1 * K candidates (safely inside [K, 4096] with ~2x margin on both sides).
-                    const float p = fminf(fmaxf((2.1f * static_cast<float>(k_u32)) * inv_n, 1.0e-5f), 0.45f);
+                    // Target ~1.75 * K candidates (safely inside [K, 2688]).
+                    const float p = fminf(fmaxf((1.75f * static_cast<float>(k_u32)) * inv_n, 1.0e-5f), 0.45f);
                     const float t = sqrtf(-2.0f * logf(p));
                     const float z =
                         t
@@ -649,21 +649,20 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
         __syncthreads();
 
         if (smem.use_fast != 0u) {
-            float t_thr[kNumProbes];
-            uint32_t l_pcnt[kNumProbes];
+            const float probe0 = smem.probe_thr[0];
+            uint32_t    l_pcnt[kNumProbes];
 #pragma unroll
             for (uint32_t j = 0; j < kNumProbes; ++j) {
-                t_thr[j]  = smem.probe_thr[j];
                 l_pcnt[j] = 0u;
             }
 
             auto collect_pass = [&](float cut, bool do_probes) {
                 auto push_cand = [&](float val, uint32_t col, bool valid) {
-                    if (do_probes && valid && val > t_thr[0]) {
+                    if (do_probes && valid && val > probe0) {
                         ++l_pcnt[0];
 #pragma unroll
                         for (uint32_t j = 1; j < kNumProbes; ++j) {
-                            if (val > t_thr[j]) {
+                            if (val > smem.probe_thr[j]) {
                                 ++l_pcnt[j];
                             }
                         }
@@ -761,7 +760,7 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
                         const float    t_lo = smem.probe_thr[best_j];
                         const float    t_hi = smem.probe_thr[best_j + 1];
                         if (c_lo > c_hi) {
-                            const float target = 2.0f * static_cast<float>(k_u32);
+                            const float target = 1.65f * static_cast<float>(k_u32);
                             const float frac   = fminf(fmaxf((static_cast<float>(c_lo) - target)
                                                                / static_cast<float>(c_lo - c_hi),
                                                            0.05f),
