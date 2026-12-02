@@ -14,6 +14,7 @@ from rtp_llm.utils.process_manager import (
     DEFERRED_GROUP_SHUTDOWN_HEADROOM_SECONDS_ENV,
     SHUTDOWN_TIMEOUT_ENV,
     STOP_TIMEOUT_MS_ENV,
+    CrashSafeSharedEvent,
     ProcessManager,
 )
 
@@ -1856,6 +1857,77 @@ class TestFailureShutdownPaths(unittest.TestCase):
             self.manager.failure_detected,
             "graceful path should not flip failure_detected",
         )
+
+    def test_crash_safe_shared_event_does_not_deadlock_after_waiter_sigabrt(self):
+        """A child killed by SIGABRT while inside service_draining.wait() must
+        never block CrashSafeSharedEvent.set() or ProcessManager teardown."""
+        ctx = multiprocessing.get_context("fork")
+        event = CrashSafeSharedEvent(ctx=ctx, poll_interval=0.01)
+
+        def _waiter():
+            event.wait(30.0)
+
+        victim = ctx.Process(target=_waiter, name="rank-6")
+        victim.start()
+        time.sleep(0.1)
+        os.kill(victim.pid, signal.SIGABRT)
+        victim.join(timeout=5)
+        self.assertFalse(victim.is_alive())
+
+        survivor = _FakeProc("rank-0", alive=True)
+        manager = ProcessManager(
+            shutdown_timeout=10,
+            monitor_interval=0.01,
+            service_draining=event,
+        )
+        manager.POST_KILL_REAP_WINDOW = 0.05
+        manager.set_processes([victim, survivor], shutdown_group="backend")
+
+        kills = []
+        with (
+            patch("os.kill", side_effect=lambda pid, sig: kills.append((pid, sig))),
+            _watchdog(3, "ProcessManager deadlocked marking CrashSafeSharedEvent"),
+        ):
+            manager._monitor_processes_health()
+
+        self.assertTrue(event.is_set())
+        self.assertTrue(manager.failure_detected)
+        self.assertIn((survivor.pid, signal.SIGKILL), kills)
+
+    def test_legacy_mp_event_waiter_sigabrt_does_not_block_failure_teardown(self):
+        """Even if a caller injects a legacy multiprocessing.Event whose waiter
+        died via SIGABRT, failure teardown still escalates to SIGKILL."""
+        ctx = multiprocessing.get_context("fork")
+        event = ctx.Event()
+
+        def _waiter():
+            event.wait(30.0)
+
+        victim = ctx.Process(target=_waiter, name="rank-6")
+        victim.start()
+        time.sleep(0.1)
+        os.kill(victim.pid, signal.SIGABRT)
+        victim.join(timeout=5)
+        self.assertFalse(victim.is_alive())
+
+        survivor = _FakeProc("rank-0", alive=True)
+        manager = ProcessManager(
+            shutdown_timeout=10,
+            monitor_interval=0.01,
+            service_draining=event,
+        )
+        manager.POST_KILL_REAP_WINDOW = 0.05
+        manager.set_processes([victim, survivor], shutdown_group="backend")
+
+        kills = []
+        with (
+            patch("os.kill", side_effect=lambda pid, sig: kills.append((pid, sig))),
+            _watchdog(5, "ProcessManager deadlocked on legacy multiprocessing.Event"),
+        ):
+            manager._monitor_processes_health()
+
+        self.assertTrue(manager.failure_detected)
+        self.assertIn((survivor.pid, signal.SIGKILL), kills)
 
 
 if __name__ == "__main__":

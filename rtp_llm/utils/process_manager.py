@@ -1,4 +1,5 @@
 import logging
+import multiprocessing
 import os
 import signal
 import threading
@@ -29,6 +30,49 @@ PRE_STOP_DRAIN_HEADROOM_SECONDS_ENV = "RTP_LLM_PRE_STOP_DRAIN_HEADROOM_SECONDS"
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 600
 DEFAULT_DEFERRED_GROUP_SHUTDOWN_HEADROOM_SECONDS = 60.0
 DEFAULT_BACKEND_POST_FRONTEND_DRAIN_SECONDS = 120.0
+
+
+class CrashSafeSharedEvent:
+    """Cross-process boolean flag backed by shared memory without POSIX semaphores.
+
+    CPython's ``multiprocessing.Event`` delegates ``set()`` to
+    ``Condition.notify_all()``, which blocks forever in
+    ``_woken_count.acquire()`` if any child process dies via SIGABRT/SIGKILL
+    while another thread is inside ``wait()`` (e.g. BackendManager's
+    ``_watch_service_draining`` thread). Backing the flag with an unlocked
+    ``RawValue('b', 0)`` makes ``set()`` and ``is_set()`` wait-free and
+    immune to dead-waiter deadlocks across process crashes.
+    """
+
+    def __init__(self, ctx=None, poll_interval: float = 0.02):
+        mp_ctx = ctx if ctx is not None else multiprocessing.get_context()
+        self._flag = mp_ctx.RawValue("b", 0)
+        self._poll_interval = max(0.001, float(poll_interval))
+
+    def set(self) -> None:
+        self._flag.value = 1
+
+    def clear(self) -> None:
+        self._flag.value = 0
+
+    def is_set(self) -> bool:
+        return bool(self._flag.value)
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        if self._flag.value:
+            return True
+        if timeout is not None and timeout <= 0:
+            return bool(self._flag.value)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._flag.value:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return bool(self._flag.value)
+                time.sleep(min(self._poll_interval, remaining))
+            else:
+                time.sleep(self._poll_interval)
+        return True
 
 
 class ProcessManager:
@@ -119,8 +163,30 @@ class ProcessManager:
         self.shutdown_requested = True
 
     def _mark_service_draining(self):
-        if self.service_draining is not None:
+        if self.service_draining is None:
+            return
+        if (
+            isinstance(self.service_draining, CrashSafeSharedEvent)
+            or not self.failure_detected
+        ):
             self.service_draining.set()
+            return
+        # Defense-in-depth for callers passing a legacy multiprocessing.Event:
+        # if a child crashed inside wait(), Event.set() can deadlock forever in
+        # Condition.notify_all(). Bound the wait so failure teardown still
+        # terminates surviving ranks and exits the parent.
+        notifier = threading.Thread(
+            target=self.service_draining.set,
+            name="mark_service_draining",
+            daemon=True,
+        )
+        notifier.start()
+        notifier.join(timeout=0.5)
+        if notifier.is_alive():
+            logging.warning(
+                "Timed out marking legacy service_draining event during failure "
+                "shutdown; continuing teardown"
+            )
 
     def _defer_first_sigterm_if_needed(self, signum) -> bool:
         if not self._defer_first_sigterm or signum != signal.SIGTERM:
