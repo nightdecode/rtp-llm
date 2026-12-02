@@ -4,6 +4,9 @@
 
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <ATen/cuda/CachingHostAllocator.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
 #include <limits>
 #include <math_constants.h>
@@ -11,6 +14,50 @@
 namespace rtp_llm {
 
 namespace {
+
+constexpr int kRowsPerLaunch    = 64;
+constexpr int kPrepareBlockSize = 256;
+
+template<typename Row>
+struct PrepareRows {
+    Row rows[kRowsPerLaunch];
+};
+
+struct PageSnapshotRow {
+    const int32_t* source[2] = {};
+    int64_t        stride[2] = {};
+    int64_t        width[2]  = {};
+};
+
+struct PageSnapshotGather {
+    PrepareRows<PageSnapshotRow> rows;
+    const int32_t*               host[2];
+    int32_t*                     output[2];
+    int64_t                      groups[2], width[2], host_group_stride[2], host_row_stride[2];
+    int64_t                      batch, offset;
+};
+
+static_assert(sizeof(PageSnapshotGather) < 4096, "Keep snapshot launch parameters below the CUDA 4 KiB limit");
+
+__global__ void mtpGatherPageSnapshotsKernel(PageSnapshotGather params) {
+    const int     table = blockIdx.z;
+    const int64_t group = blockIdx.x;
+    if (group >= params.groups[table]) {
+        return;
+    }
+    const auto  row    = params.rows.rows[blockIdx.y];
+    const auto  index  = params.offset + blockIdx.y;
+    const auto* source = row.source[table];
+    const auto* host   = params.host[table] ?
+                             params.host[table] + group * params.host_group_stride[table]
+                                 + index * params.host_row_stride[table] :
+                             nullptr;
+    auto*       output = params.output[table] + (group * params.batch + index) * params.width[table];
+    for (int64_t col = threadIdx.x; col < params.width[table]; col += blockDim.x) {
+        output[col] =
+            source && col < row.width[table] ? source[group * row.stride[table] + col] : (host ? host[col] : 0);
+    }
+}
 
 __global__ void mtpTargetVerifyPrepareKernel(const int32_t* __restrict__ sequence_lengths,
                                              int32_t* __restrict__ input_lengths,
@@ -900,6 +947,159 @@ void invokeMtpSpecSamplerTokenMatrix(const torch::Tensor& history,
                                                                           output.size(1),
                                                                           gamma);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+bool tryMtpGatherPageSnapshots(const torch::Tensor&              physical_host,
+                               const torch::Tensor&              kernel_host,
+                               const std::vector<torch::Tensor>& physical_snapshots,
+                               const std::vector<torch::Tensor>& kernel_snapshots,
+                               torch::Tensor&                    physical_output,
+                               torch::Tensor&                    kernel_output,
+                               cudaStream_t                      stream) {
+    const torch::Tensor               hosts[2]     = {physical_host, kernel_host};
+    const std::vector<torch::Tensor>* snapshots[2] = {&physical_snapshots, &kernel_snapshots};
+    for (int table = 0; table < 2; ++table) {
+        const auto& host = hosts[table];
+        if (!host.defined() || !host.device().is_cpu() || (host.numel() > 0 && !host.is_pinned())
+            || host.scalar_type() != torch::kInt32 || host.dim() != 3 || host.stride(2) != 1
+            || snapshots[table]->size() != static_cast<size_t>(host.size(1))) {
+            return false;
+        }
+    }
+    if (physical_host.size(1) != kernel_host.size(1)) {
+        return false;
+    }
+    const auto device = c10::cuda::current_device();
+    for (int table = 0; table < 2; ++table) {
+        for (const auto& snapshot : *snapshots[table]) {
+            if (snapshot.defined()
+                && (!snapshot.is_cuda() || snapshot.get_device() != device || snapshot.scalar_type() != torch::kInt32
+                    || snapshot.dim() != 3 || snapshot.size(0) != hosts[table].size(0) || snapshot.size(1) != 1
+                    || snapshot.size(2) > hosts[table].size(2) || snapshot.stride(2) != 1)) {
+                return false;
+            }
+        }
+    }
+    torch::Tensor outputs[2];
+    auto          storage = torch::empty({physical_host.numel() + kernel_host.numel()},
+                                physical_host.options().device(torch::kCUDA).pinned_memory(false));
+    outputs[0]            = storage.narrow(0, 0, physical_host.numel()).view(physical_host.sizes());
+    outputs[1]            = storage.narrow(0, physical_host.numel(), kernel_host.numel()).view(kernel_host.sizes());
+    PageSnapshotGather params{};
+    params.batch = physical_host.size(1);
+    for (int table = 0; table < 2; ++table) {
+        const auto& host                = hosts[table];
+        params.host[table]              = host.data_ptr<int32_t>();
+        params.output[table]            = outputs[table].data_ptr<int32_t>();
+        params.groups[table]            = host.size(0);
+        params.width[table]             = host.size(2);
+        params.host_group_stride[table] = host.stride(0);
+        params.host_row_stride[table]   = host.stride(1);
+        for (const auto& snapshot : *snapshots[table]) {
+            if (snapshot.defined()) {
+                c10::cuda::CUDACachingAllocator::recordStream(snapshot.storage().data_ptr(),
+                                                              at::cuda::getCurrentCUDAStream());
+            }
+        }
+    }
+    const auto groups = std::max(params.groups[0], params.groups[1]);
+    if (groups > 0 && (params.width[0] > 0 || params.width[1] > 0)) {
+        for (int64_t offset = 0; offset < params.batch; offset += kRowsPerLaunch) {
+            const auto count = std::min<int64_t>(kRowsPerLaunch, params.batch - offset);
+            params.offset    = offset;
+            for (int64_t row = 0; row < count; ++row) {
+                for (int table = 0; table < 2; ++table) {
+                    const auto& snapshot                = (*snapshots[table])[offset + row];
+                    params.rows.rows[row].source[table] = snapshot.defined() ? snapshot.data_ptr<int32_t>() : nullptr;
+                    params.rows.rows[row].width[table]  = snapshot.defined() ? snapshot.size(2) : 0;
+                    params.rows.rows[row].stride[table] = snapshot.defined() ? snapshot.stride(0) : 0;
+                }
+            }
+            mtpGatherPageSnapshotsKernel<<<dim3(groups, count, 2), kPrepareBlockSize, 0, stream>>>(params);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        for (const auto& host : hosts) {
+            if (host.numel()) {
+                at::cuda::CachingHostAllocator_recordEvent(
+                    host.data_ptr(), host.storage().data_ptr().get_context(), at::cuda::getCurrentCUDAStream());
+            }
+        }
+    }
+    physical_output = std::move(outputs[0]);
+    kernel_output   = std::move(outputs[1]);
+    return true;
+}
+
+bool tryMtpGatherPageSnapshots(const std::vector<torch::Tensor>& physical_snapshots,
+                               const std::vector<torch::Tensor>& kernel_snapshots,
+                               int64_t                           physical_groups,
+                               int64_t                           physical_width,
+                               int64_t                           kernel_groups,
+                               int64_t                           kernel_width,
+                               torch::Tensor&                    physical_output,
+                               torch::Tensor&                    kernel_output,
+                               cudaStream_t                      stream) {
+    if (physical_snapshots.size() != kernel_snapshots.size() || physical_groups < 0 || physical_width < 0
+        || kernel_groups < 0 || kernel_width < 0) {
+        return false;
+    }
+    const int64_t                     batch           = static_cast<int64_t>(physical_snapshots.size());
+    const int64_t                     table_groups[2] = {physical_groups, kernel_groups};
+    const int64_t                     table_widths[2] = {physical_width, kernel_width};
+    const std::vector<torch::Tensor>* snapshots[2]    = {&physical_snapshots, &kernel_snapshots};
+    const auto                        device          = c10::cuda::current_device();
+    for (int table = 0; table < 2; ++table) {
+        for (const auto& snapshot : *snapshots[table]) {
+            if (!snapshot.defined() || !snapshot.is_cuda() || snapshot.get_device() != device
+                || snapshot.scalar_type() != torch::kInt32 || snapshot.dim() != 3
+                || snapshot.size(0) != table_groups[table] || snapshot.size(1) != 1
+                || snapshot.size(2) > table_widths[table] || snapshot.stride(2) != 1) {
+                return false;
+            }
+        }
+    }
+    const int64_t phys_numel = physical_groups * batch * physical_width;
+    const int64_t kern_numel = kernel_groups * batch * kernel_width;
+    const auto    cuda_i32   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto          storage    = torch::empty({phys_numel + kern_numel}, cuda_i32);
+    torch::Tensor outputs[2] = {
+        storage.narrow(0, 0, phys_numel).view({physical_groups, batch, physical_width}),
+        storage.narrow(0, phys_numel, kern_numel).view({kernel_groups, batch, kernel_width}),
+    };
+    PageSnapshotGather params{};
+    params.batch = batch;
+    for (int table = 0; table < 2; ++table) {
+        params.host[table]              = nullptr;
+        params.output[table]            = outputs[table].data_ptr<int32_t>();
+        params.groups[table]            = table_groups[table];
+        params.width[table]             = table_widths[table];
+        params.host_group_stride[table] = 0;
+        params.host_row_stride[table]   = 0;
+        for (const auto& snapshot : *snapshots[table]) {
+            c10::cuda::CUDACachingAllocator::recordStream(snapshot.storage().data_ptr(),
+                                                          at::cuda::getCurrentCUDAStream());
+        }
+    }
+    const auto groups = std::max(params.groups[0], params.groups[1]);
+    if (groups > 0 && (params.width[0] > 0 || params.width[1] > 0)) {
+        for (int64_t offset = 0; offset < params.batch; offset += kRowsPerLaunch) {
+            const auto count = std::min<int64_t>(kRowsPerLaunch, params.batch - offset);
+            params.offset    = offset;
+            for (int64_t row = 0; row < count; ++row) {
+                for (int table = 0; table < 2; ++table) {
+                    const auto& snapshot                = (*snapshots[table])[offset + row];
+                    params.rows.rows[row].source[table] = snapshot.data_ptr<int32_t>();
+                    params.rows.rows[row].width[table]  = snapshot.size(2);
+                    params.rows.rows[row].stride[table] = snapshot.stride(0);
+                }
+            }
+            mtpGatherPageSnapshotsKernel<<<dim3(groups, count, 2), kPrepareBlockSize, 0, stream>>>(params);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+    }
+    physical_output = std::move(outputs[0]);
+    kernel_output   = std::move(outputs[1]);
+    return true;
 }
 
 }  // namespace rtp_llm

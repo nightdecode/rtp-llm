@@ -87,4 +87,27 @@ void invokeMtpSpecSamplerTokenMatrix(const torch::Tensor& history,
                                      torch::Tensor&       output,
                                      int64_t              gamma,
                                      cudaStream_t         stream);
+
+// Assemble both page tables directly from device snapshots and pinned host
+// suffixes. Returns false without launching for unsupported layouts/devices.
+bool tryMtpGatherPageSnapshots(const torch::Tensor&              physical_host,
+                               const torch::Tensor&              kernel_host,
+                               const std::vector<torch::Tensor>& physical_snapshots,
+                               const std::vector<torch::Tensor>& kernel_snapshots,
+                               torch::Tensor&                    physical_output,
+                               torch::Tensor&                    kernel_output,
+                               cudaStream_t                      stream);
+
+// Assemble both page tables directly from device snapshots without host backing
+// buffers, zero-filling ragged tails on device. Returns false without launching
+// when any snapshot is missing or has an unsupported layout/device.
+bool tryMtpGatherPageSnapshots(const std::vector<torch::Tensor>& physical_snapshots,
+                               const std::vector<torch::Tensor>& kernel_snapshots,
+                               int64_t                           physical_groups,
+                               int64_t                           physical_width,
+                               int64_t                           kernel_groups,
+                               int64_t                           kernel_width,
+                               torch::Tensor&                    physical_output,
+                               torch::Tensor&                    kernel_output,
+                               cudaStream_t                      stream);
 }  // namespace rtp_llm
