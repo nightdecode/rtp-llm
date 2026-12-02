@@ -77,7 +77,6 @@ public:
     torch::Tensor                         token_ids;
     torch::Tensor                         cum_log_probs;
     torch::Tensor                         all_probs;
-    torch::Tensor                         all_probs_indices;
     torch::Tensor                         beam_index;
     torch::Tensor                         success;
     std::vector<std::optional<ErrorInfo>> processor_errors;
@@ -86,6 +85,7 @@ public:
     bool          token_ids_are_point_mass = false;
     torch::Tensor raw_logprobs_logits;
     torch::Tensor raw_logprobs_row_indices;
+    torch::Tensor all_probs_indices;
 };
 
 struct MergedOutput {
