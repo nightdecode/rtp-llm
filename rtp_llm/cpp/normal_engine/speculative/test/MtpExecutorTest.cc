@@ -5166,4 +5166,202 @@ TEST_F(MtpExecutorTest, testMixedBatchDraftModelDecodeResolvesPreTargetTokenPerR
               toVec<int32_t>(model_input.combo_tokens));
 }
 
+TEST_F(MtpExecutorTest, testComputeAsyncStepLatencyUsHandlesOverlapIdleAndReset) {
+    // First step (no previous dispatch_done anchor): full start-to-done latency.
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(1000, 0, 41000), 40000);
+    // Overlapped step (step_start < prev_dispatch_done): incremental cadence only,
+    // excluding the prior step's overlapped GPU tail.
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(15000, 41000, 73000), 32000);
+    // Back-to-back boundary (step_start == prev_dispatch_done).
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(41000, 41000, 73000), 32000);
+    // Post-idle / non-overlapped step (step_start > prev_dispatch_done): exclude idle gap.
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(5041000, 41000, 5073000), 32000);
+    // Defensive non-negative clamp if timestamps do not advance.
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(50000, 60000, 55000), 0);
+    EXPECT_EQ(MtpExecutor::computeAsyncStepLatencyUs(60000, 0, 55000), 0);
+}
+
+TEST_F(MtpExecutorTest, testAsyncDecodeStepLatencyTracksCadenceAcrossOverlapIdleAndFailure) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle   = 1;
+    test_config.vocab_size_override = 4;
+    auto  components                = createMtpExecutorComponents(test_config);
+    auto& executor                  = *components.executor;
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto cuda_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+
+    auto make_step_inputs = [&]() {
+        auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
+        auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
+        auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
+        StreamSpecUpdateInfo spec_update_info{stream_new_tokens, 1, 3, stream_hidden_states, stream_draft_token_probs};
+
+        GenerateStreamPtr s0 = createDecodeStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
+        GenerateStreamPtr s1 = createDecodeStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
+        return StreamGroups({s0, s1});
+    };
+
+    auto make_spec_output = [&]() {
+        spec::SpeculativeSamplerOutput spec_output;
+        spec_output.accept_tokens     = torch::tensor({{3, 2}, {1, 0}}, cuda_i32);
+        spec_output.accept_len        = torch::tensor({2, 1}, cuda_i32);
+        spec_output.accept_tokens_cpu = spec_output.accept_tokens.cpu();
+        spec_output.accept_len_cpu    = spec_output.accept_len.cpu();
+        return spec_output;
+    };
+
+    auto make_draft_output = [&]() {
+        MergedOutput draft_output;
+        draft_output.sampler_output.token_ids = torch::tensor({{2}, {3}}, cuda_i32);
+        draft_output.sampler_output.all_probs = torch::zeros({2, 4}, cuda_f32);
+        return draft_output;
+    };
+
+    struct GaugeSample {
+        bool   found = false;
+        double avg   = 0.0;
+        int    count = 0;
+    };
+    auto read_gauges = [](const std::shared_ptr<kmonitor::KMonitor>& monitor) {
+        kmonitor::MetricsCollector snapshot;
+        monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
+        std::map<std::string, GaugeSample> samples;
+        for (const auto* record : snapshot.GetRecords().getRecords()) {
+            for (const auto* value : record->Values()) {
+                const std::string& raw = value->Value();
+                // KMonitor gauges encode avg_sum_max_min_count.
+                GaugeSample sample;
+                sample.found           = true;
+                sample.avg             = std::stod(raw.substr(0, raw.find('_')));
+                sample.count           = std::stoi(raw.substr(raw.rfind('_') + 1));
+                samples[value->Name()] = sample;
+            }
+        }
+        return samples;
+    };
+
+    auto attach_fresh_monitor = [&](const std::string& name) {
+        auto monitor = std::make_shared<kmonitor::KMonitor>(name);
+        monitor->SetServiceName("");
+        executor.metrics_reporter_ = std::make_shared<kmonitor::MetricsReporter>(monitor, "", kmonitor::MetricsTags());
+        return monitor;
+    };
+
+    auto decode_prefix_lengths = torch::tensor({2, 2}, cuda_i32);
+    auto verify_position_ids   = torch::tensor({10, 10, 10, 11, 11, 11, 20, 20, 20, 21, 21, 21}, cuda_i32);
+    auto kv_cache_block_id =
+        torch::tensor({11, 12, 13, 21, 22, 23, 31, 32, 33, 41, 42, 43}, cuda_i32).reshape({2, 2, 3});
+    auto kv_cache_kernel_block_id =
+        torch::tensor({111, 112, 113, 121, 122, 123, 131, 132, 133, 141, 142, 143}, cuda_i32).reshape({2, 2, 3});
+
+    auto dispatch_and_sync = [&](int64_t step_start_time_us, spec::SpeculativeSamplerOutput spec_output) {
+        auto rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        auto draft_event     = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        rejection_event->record(cuda_graph::graphGetCurrentStream());
+        draft_event->record(cuda_graph::graphGetCurrentStream());
+        auto status = executor.dispatchDecodeAsync(make_step_inputs(),
+                                                   spec_output,
+                                                   decode_prefix_lengths,
+                                                   verify_position_ids,
+                                                   kv_cache_block_id,
+                                                   kv_cache_kernel_block_id,
+                                                   make_draft_output(),
+                                                   rejection_event,
+                                                   draft_event,
+                                                   step_start_time_us);
+        ASSERT_TRUE(status.ok()) << status.ToString();
+        executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+    };
+
+    // Step 0 (first step): no previous dispatch_done anchor -> reports done0 - start0.
+    auto          mon0   = attach_fresh_monitor("async_step_lat_0");
+    const int64_t start0 = autil::TimeUtility::monotonicTimeUs() - 40000;
+    dispatch_and_sync(start0, make_spec_output());
+    const int64_t done0 = executor.last_async_dispatch_done_us_;
+    ASSERT_GT(done0, start0);
+    const auto g0    = read_gauges(mon0);
+    const auto lat0  = g0.count("rtp_llm_sp_step_latency_us") ? g0.at("rtp_llm_sp_step_latency_us") : GaugeSample{};
+    const auto tpot0 = g0.count("rtp_llm_sp_estimate_tpot_us") ? g0.at("rtp_llm_sp_estimate_tpot_us") : GaugeSample{};
+    ASSERT_TRUE(lat0.found);
+    ASSERT_TRUE(tpot0.found);
+    EXPECT_EQ(lat0.count, 1);
+    EXPECT_NEAR(lat0.avg, static_cast<double>(done0 - start0), 1.0);
+    EXPECT_GE(lat0.avg, 40000.0);
+    EXPECT_NEAR(tpot0.avg, lat0.avg / 1.5, 1.0);
+
+    // Step 1 (overlapped step): started 100ms before Step 0 finished.
+    // Must report incremental cadence (done1 - done0), not sojourn (done1 - start1).
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    auto          mon1   = attach_fresh_monitor("async_step_lat_1");
+    const int64_t start1 = done0 - 100000;
+    dispatch_and_sync(start1, make_spec_output());
+    const int64_t done1 = executor.last_async_dispatch_done_us_;
+    ASSERT_GT(done1, done0);
+    const auto g1    = read_gauges(mon1);
+    const auto lat1  = g1.count("rtp_llm_sp_step_latency_us") ? g1.at("rtp_llm_sp_step_latency_us") : GaugeSample{};
+    const auto tpot1 = g1.count("rtp_llm_sp_estimate_tpot_us") ? g1.at("rtp_llm_sp_estimate_tpot_us") : GaugeSample{};
+    ASSERT_TRUE(lat1.found);
+    ASSERT_TRUE(tpot1.found);
+    EXPECT_EQ(lat1.count, 1);
+    EXPECT_NEAR(lat1.avg, static_cast<double>(done1 - done0), 1.0);
+    EXPECT_LT(lat1.avg, static_cast<double>(done1 - start1) - 50000.0);
+    EXPECT_NEAR(tpot1.avg, lat1.avg / 1.5, 1.0);
+
+    // Step 2 (non-overlapped after idle gap): start2 > done1 -> excludes idle gap.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto          mon2   = attach_fresh_monitor("async_step_lat_2");
+    const int64_t start2 = autil::TimeUtility::monotonicTimeUs();
+    ASSERT_GT(start2, done1 + 40000);
+    dispatch_and_sync(start2, make_spec_output());
+    const int64_t done2 = executor.last_async_dispatch_done_us_;
+    ASSERT_GE(done2, start2);
+    const auto g2   = read_gauges(mon2);
+    const auto lat2 = g2.count("rtp_llm_sp_step_latency_us") ? g2.at("rtp_llm_sp_step_latency_us") : GaugeSample{};
+    ASSERT_TRUE(lat2.found);
+    EXPECT_EQ(lat2.count, 1);
+    EXPECT_NEAR(lat2.avg, static_cast<double>(done2 - start2), 1.0);
+    EXPECT_LT(lat2.avg, static_cast<double>(done2 - done1) - 30000.0);
+
+    // Step 3 (worker exception): clears last_async_dispatch_done_us_ and reports no metric.
+    auto mon3                         = attach_fresh_monitor("async_step_lat_3");
+    auto bad_spec_output              = make_spec_output();
+    bad_spec_output.accept_tokens_cpu = torch::Tensor();
+    {
+        auto rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        auto draft_event     = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+        rejection_event->record(cuda_graph::graphGetCurrentStream());
+        draft_event->record(cuda_graph::graphGetCurrentStream());
+        auto status = executor.dispatchDecodeAsync(make_step_inputs(),
+                                                   bad_spec_output,
+                                                   decode_prefix_lengths,
+                                                   verify_position_ids,
+                                                   kv_cache_block_id,
+                                                   kv_cache_kernel_block_id,
+                                                   make_draft_output(),
+                                                   rejection_event,
+                                                   draft_event,
+                                                   autil::TimeUtility::monotonicTimeUs());
+        ASSERT_TRUE(status.ok()) << status.ToString();
+        EXPECT_THROW(executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream()), std::exception);
+    }
+    EXPECT_EQ(executor.last_async_dispatch_done_us_, 0);
+    EXPECT_EQ(read_gauges(mon3).count("rtp_llm_sp_step_latency_us"), 0);
+
+    // Step 4 (recovery after failure): anchor was cleared -> falls back to done4 - start4.
+    auto          mon4   = attach_fresh_monitor("async_step_lat_4");
+    const int64_t start4 = autil::TimeUtility::monotonicTimeUs() - 30000;
+    dispatch_and_sync(start4, make_spec_output());
+    const int64_t done4 = executor.last_async_dispatch_done_us_;
+    ASSERT_GT(done4, start4);
+    const auto g4   = read_gauges(mon4);
+    const auto lat4 = g4.count("rtp_llm_sp_step_latency_us") ? g4.at("rtp_llm_sp_step_latency_us") : GaugeSample{};
+    ASSERT_TRUE(lat4.found);
+    EXPECT_EQ(lat4.count, 1);
+    EXPECT_NEAR(lat4.avg, static_cast<double>(done4 - start4), 1.0);
+    EXPECT_GE(lat4.avg, 30000.0);
+}
+
 }  // namespace rtp_llm

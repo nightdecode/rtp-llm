@@ -101,6 +101,8 @@ public:
                                                              bool linear_attention,
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
+    static int64_t
+    computeAsyncStepLatencyUs(int64_t step_start_time_us, int64_t prev_dispatch_done_us, int64_t dispatch_done_us);
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
@@ -364,6 +366,10 @@ private:
     // Declare the worker after its target so destruction joins the worker first.
     std::unique_ptr<SpecLogitsVerifyRunner> spec_logits_verify_runner_;
     AsyncRunner                             spec_logits_verify_async_runner_;
+
+    // Updated exclusively on spec_bookkeeping_runner_'s single worker thread;
+    // declared before the runner so destruction joins the worker first.
+    int64_t last_async_dispatch_done_us_ = 0;
 
     // Bookkeeping worker for stream-async decode dispatch. It owns a CUDA
     // stream + thread and runs D2H/specUpdate/KV release off the main thread.

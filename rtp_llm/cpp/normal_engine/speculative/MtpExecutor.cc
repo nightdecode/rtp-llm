@@ -81,6 +81,19 @@ int MtpExecutor::selectMtpPreviousSeqLenUpperBound(bool pending, int previous_ne
     return pending && previous_next_bound > 0 ? previous_next_bound : host_seq_len;
 }
 
+int64_t MtpExecutor::computeAsyncStepLatencyUs(int64_t step_start_time_us,
+                                               int64_t prev_dispatch_done_us,
+                                               int64_t dispatch_done_us) {
+    // When async decode steps overlap (step_start_time_us < prev_dispatch_done_us),
+    // dispatch_done_us - step_start_time_us includes the prior step's GPU tail.
+    // Anchoring at max(step_start_time_us, prev_dispatch_done_us) measures the
+    // incremental inter-step cadence during overlap while excluding idle gaps
+    // and preserving single-step latency on the first or non-overlapping step.
+    const int64_t effective_start_us =
+        prev_dispatch_done_us > 0 ? std::max(step_start_time_us, prev_dispatch_done_us) : step_start_time_us;
+    return std::max<int64_t>(0, dispatch_done_us - effective_start_us);
+}
+
 GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role) {
     RTP_LLM_CHECK_WITH_INFO(model != nullptr, "model is null before forward");
     if (model_inputs_logger_) {
@@ -3894,7 +3907,8 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
 
     spec_bookkeeping_runner_.launch([processor,
                                      hold,
-                                     reporter = metrics_reporter_,
+                                     reporter              = metrics_reporter_,
+                                     last_dispatch_done_us = &last_async_dispatch_done_us_,
                                      step_start_time_us,
                                      propose_step       = propose_step_,
                                      stream_groups_copy = std::move(stream_groups_copy),
@@ -3928,14 +3942,19 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         }
         hold->finish(&worker_err);
         if (worker_err) {
+            *last_dispatch_done_us = 0;
             std::rethrow_exception(worker_err);
         }
         if (!status.ok()) {
+            *last_dispatch_done_us = 0;
             return;
         }
+        const int64_t prev_dispatch_done_us = *last_dispatch_done_us;
+        *last_dispatch_done_us              = dispatch_done_us;
         if (reporter) {
             RtpLLMSpeculativeEngineMetricsCollector sp;
-            sp.step_latency_us = dispatch_done_us - step_start_time_us;
+            sp.step_latency_us =
+                MtpExecutor::computeAsyncStepLatencyUs(step_start_time_us, prev_dispatch_done_us, dispatch_done_us);
             // dispatchDecode has already synchronized this round's host accept lengths.
             sp.total_accepted_token_num = spec_decode_copy.accept_len_cpu.sum().item<int64_t>();
             sp.total_stream_num         = stream_groups_copy.size();
