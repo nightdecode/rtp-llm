@@ -73,6 +73,7 @@ protected:
     // sampler_->forward, then forks the bookkeeping worker to wait on the
     // event and run dispatch + per-stream update off the main thread.
     absl::Status dispatchOutputAsync(const StreamGroups&           stream_groups,
+                                     const torch::Tensor&          decode_prefix_lengths,
                                      GptModelOutputs               model_output,
                                      SamplerOutput                 sampler_output,
                                      std::shared_ptr<torch::Event> sampler_event,
@@ -80,7 +81,9 @@ protected:
                                      std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
     bool has_engram_ = false;
-    void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
+    void publishNormalDeviceState(const StreamGroups&  stream_groups,
+                                  const SamplerOutput& sampler_output,
+                                  const torch::Tensor& decode_prefix_lengths = torch::Tensor());
     void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
 
     // Env-gated path that moves metadata tensors to CUDA before tpSyncModelInputs.
