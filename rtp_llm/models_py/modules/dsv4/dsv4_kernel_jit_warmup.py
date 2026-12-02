@@ -3278,6 +3278,38 @@ def _warmup_ppu_fp4_cp_sharded(device: torch.device) -> None:
     _sync_cuda(device)
 
 
+def _warmup_ppu_prefill_hc_pre_quant(device: torch.device) -> None:
+    from rtp_llm.models_py.modules.dsv4 import tilelang_kernels  # noqa: F401
+    from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_pre_quant import (
+        hc_pre_norm_quantized,
+    )
+
+    rows = 4
+    partials = torch.zeros((1, rows, 24), dtype=torch.float32, device=device)
+    squares = torch.ones((1, rows), dtype=torch.float32, device=device)
+    scale = torch.ones((3,), dtype=torch.float32, device=device)
+    base = torch.zeros((24,), dtype=torch.float32, device=device)
+    residual = torch.zeros((rows, 4, 4096), dtype=torch.bfloat16, device=device)
+    weight = torch.ones((4096,), dtype=torch.bfloat16, device=device)
+    hc_pre_norm_quantized(
+        partials,
+        squares,
+        scale,
+        base,
+        residual,
+        weight,
+        1e-6,
+        1e-6,
+        20,
+        1e-6,
+        column_scales=False,
+        scale_ue8m0=True,
+        use_splitcta=False,
+    )
+    del partials, squares, scale, base, residual, weight
+    _sync_cuda(device)
+
+
 @torch.inference_mode()
 def warmup_ppu_dsv4_extra_jit(
     model: Any,
@@ -3363,6 +3395,7 @@ def warmup_ppu_dsv4_extra_jit(
     def _run_warmup_launches() -> None:
         if targets["prefill_w4a8_normal"] is not None:
             _warmup_ppu_prefill_w4a8_normal(targets["prefill_w4a8_normal"], device)
+            _warmup_ppu_prefill_hc_pre_quant(device)
         if has_fp4_cp_sharded:
             _warmup_ppu_fp4_cp_sharded(device)
         if targets["decode_w4a8_masked"] is not None:

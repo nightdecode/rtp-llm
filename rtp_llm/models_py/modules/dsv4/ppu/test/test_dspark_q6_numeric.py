@@ -559,7 +559,7 @@ class SourceFingerprintTest(unittest.TestCase):
             "mhc_pre_eps",
             "mixes_shared",
             "sumsq[0] / hidden_size + norm_eps",
-            "T.Kernel(num_tokens, threads=96)",
+            "T.Kernel(num_tokens, threads=128)",
         ],
         "pre_quant": [
             "hidden_size // 128",
