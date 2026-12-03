@@ -149,6 +149,7 @@ public:
     virtual void                 regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);
     virtual int64_t              getMrCostTimeMs() const;
     virtual size_t               freeBlocksNum() const;
+    virtual size_t               minFullGroupFreeBlocksNum() const;
     virtual size_t               availableBlocksNum() const;
     virtual size_t               availableTokensNum() const;
     virtual size_t               totalTokensNum() const;

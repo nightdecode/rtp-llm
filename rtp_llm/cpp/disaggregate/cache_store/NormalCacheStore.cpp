@@ -5,7 +5,9 @@
 
 #include "autil/LockFreeThreadPool.h"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace rtp_llm {
@@ -295,7 +297,8 @@ void NormalCacheStore::runLoadTask(const std::shared_ptr<RequestBlockBuffer>&   
             callback(false, CacheStoreErrorCode::LoadBufferTimeout);
             return;
         }
-        timeout_ms = remaining_ms;
+        timeout_ms = static_cast<uint32_t>(
+            std::min<int64_t>(remaining_ms, static_cast<int64_t>(std::numeric_limits<int>::max())));
     }
     auto load_request = std::make_shared<LoadRequest>(
         ip, port, rdma_port, request_block_buffer, callback, timeout_ms, partition_count, partition_id);

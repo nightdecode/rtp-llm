@@ -5,14 +5,48 @@
 #include "aios/network/arpc/arpc/ANetRPCController.h"
 #include "autil/NetUtil.h"
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace rtp_llm {
 namespace transfer {
 namespace barex_rdma {
 
 namespace {
+
+bool probeExclusiveTcpPort(uint32_t port, int* out_errno) {
+    if (port == 0 || port > 65535) {
+        if (out_errno) {
+            *out_errno = EINVAL;
+        }
+        return false;
+    }
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (out_errno) {
+            *out_errno = errno;
+        }
+        return false;
+    }
+    int reuse_addr = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse_addr, sizeof(reuse_addr));
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(static_cast<uint16_t>(port));
+    const int rc         = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int bind_errno = rc == 0 ? 0 : errno;
+    ::close(fd);
+    if (out_errno) {
+        *out_errno = bind_errno;
+    }
+    return rc == 0;
+}
 
 inline TransferErrorCode transRdmaErrorCode(::rdma_transfer::RdmaTransferErrorCodePB error_code) {
     switch (error_code) {
@@ -130,6 +164,17 @@ bool RdmaKVCacheSender::init(int      tcp_io_thread_count,
     // Fall back to randomPort() only when 0 (unit tests without explicit port assignment).
     const uint32_t effective_rdma_listen_port =
         rdma_listen_port > 0 ? rdma_listen_port : static_cast<uint32_t>(autil::NetUtil::randomPort());
+    if (rdma_listen_port > 0) {
+        int probe_errno = 0;
+        if (!probeExclusiveTcpPort(effective_rdma_listen_port, &probe_errno)) {
+            RTP_LLM_LOG_ERROR("RDMA listen port %u failed exclusive bind probe (errno=%d: %s); "
+                              "refusing SO_REUSEPORT co-bind",
+                              effective_rdma_listen_port,
+                              probe_errno,
+                              std::strerror(probe_errno));
+            return false;
+        }
+    }
     rdma_server_ = createRdmaServer(
         rdma_memory_manager_, effective_rdma_listen_port, rdma_io_thread_count, rdma_worker_thread_count);
     if (!rdma_server_) {

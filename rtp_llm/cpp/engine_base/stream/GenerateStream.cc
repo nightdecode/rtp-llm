@@ -341,9 +341,14 @@ bool GenerateStream::hasPendingLocalCleanup() const {
     if (!isFinished() || isDeferredReleasePending() || hasPendingAsyncBookkeeping()) {
         return true;
     }
+    // If async GPU completion could not be confirmed, releaseResource() deliberately
+    // quarantines the stream's KV blocks to prevent GPU UAF; do not hold PDCancelRegistry
+    // tombstones forever waiting for a release that will never happen.
+    const bool                  resource_quarantined = hasUnconfirmedAsyncGpuAccess();
     std::lock_guard<std::mutex> lock(*mutex_);
     const auto&                 resource = *stream_cache_resource_;
-    return (resource.resourceContext().cache_manager && !resource.isResourceReleased()) || resource.p2pReleasePending();
+    return (!resource_quarantined && resource.resourceContext().cache_manager && !resource.isResourceReleased())
+           || resource.p2pReleasePending();
 }
 
 void GenerateStream::incPendingAsyncBookkeeping() {

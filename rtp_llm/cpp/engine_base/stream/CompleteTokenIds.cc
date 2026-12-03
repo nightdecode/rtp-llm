@@ -254,11 +254,11 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
         }
     }
     batch_size_ = new_batch_size;
-    setSeqLength(cur_len + num_new_tokens);
     if (commits_first_token) {
         first_token_time_us_    = autil::TimeUtility::currentTimeInMicroSeconds();
         first_token_latency_us_ = first_token_time_us_ - begin_time_us;
     }
+    setSeqLength(cur_len + num_new_tokens);
 
     RTP_LLM_LOG_DEBUG("update token, num_new_tokens: %d, after update is %s", num_new_tokens, showStatus(0).c_str());
     return true;

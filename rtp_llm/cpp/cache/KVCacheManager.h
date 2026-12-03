@@ -138,6 +138,7 @@ public:
 
     // 资源统计和信息查询
     size_t      freeBlocksNum() const;
+    size_t      minFullGroupFreeBlocksNum() const;
     size_t      availableBlocksNum() const;
     size_t      reserveBlocksNum() const;
     size_t      availableTokensNum() const;

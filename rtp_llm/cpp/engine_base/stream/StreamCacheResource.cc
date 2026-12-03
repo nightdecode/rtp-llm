@@ -808,15 +808,25 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override) {
         const int base_seq_len = seq_len_override >= 0 ? seq_len_override : stream_->seqLength();
         const int cur_need     = singleBatchNeedBlocks(base_seq_len, static_cast<int>(stream_->reserveStep()));
         if (cur_need > 0) {
-            const size_t free_blocks = resource_context_.cache_manager->freeBlocksNum();
-            const size_t safety_need = static_cast<size_t>(cur_need) + static_cast<size_t>(kv_prealloc_blocks) * 4 + 256;
-            if (free_blocks > safety_need) {
-                malloc_info.prealloc_reserve_tokens = kv_prealloc_blocks * seqSizePerBlock();
+            const size_t min_full_free = resource_context_.cache_manager->minFullGroupFreeBlocksNum();
+            const size_t safety_need   = static_cast<size_t>(cur_need) + static_cast<size_t>(kv_prealloc_blocks) * 4 + 256;
+            if (min_full_free > safety_need) {
+                int prealloc_tokens = kv_prealloc_blocks * seqSizePerBlock();
+                const int max_seq_len = stream_->maxSeqLen();
+                if (max_seq_len > 0) {
+                    const int remaining = std::max(0, max_seq_len - (base_seq_len + static_cast<int>(stream_->reserveStep())));
+                    prealloc_tokens     = std::min(prealloc_tokens, remaining);
+                }
+                malloc_info.prealloc_reserve_tokens = prealloc_tokens;
             }
         }
     }
 
     auto result = resource_context_.cache_manager->malloc(malloc_info);
+    if (!result.success && malloc_info.prealloc_reserve_tokens > 0) {
+        malloc_info.prealloc_reserve_tokens = 0;
+        result                              = resource_context_.cache_manager->malloc(malloc_info);
+    }
     if (!result.success) {
         malloc_failed_times_++;
         return absl::InternalError("malloc failed");

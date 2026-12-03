@@ -1622,6 +1622,14 @@ private:
         std::string       extra      = kv_cache_config_.kvcm_model_extra_info;
         extra += '/' + autil::EnvUtil::getEnv("BIZ_NAME", std::string("")) + '/'
                  + std::to_string(hashString(autil::EnvUtil::getEnv("CHECKPOINT_PATH", std::string(""))));
+        const bool cp_kv_sharded = parallelism_config_.prefill_cp_config.kv_cache_sharded;
+        const int64_t effective_cp_size =
+            cp_kv_sharded ? std::max<int64_t>(parallelism_config_.prefill_cp_config.prefill_cp_size,
+                                              parallelism_config_.tp_size) :
+                            1;
+        if (cp_kv_sharded) {
+            extra += "/cp_kv_sharded=1/cp_size=" + std::to_string(effective_cp_size);
+        }
         std::string draft_info;
         if (!cache_config_.mtp_sub_configs.empty()) {
             draft_info = '{' + sp_config_.to_string() + '}';
@@ -1631,7 +1639,8 @@ private:
                  << ";block_size:" << cache_config_.seq_size_per_block << ";model_name:" << model_name
                  << ";dtype_str:" << dtype << ";use_mla:" << cache_config_.use_mla
                  << ";fp8_kv_cache:" << kv_cache_config_.fp8_kv_cache << ";tp_size:" << parallelism_config_.tp_size
-                 << ";dp_size:" << parallelism_config_.dp_size << ";extra_info:" << extra
+                 << ";dp_size:" << parallelism_config_.dp_size << ";cp_kv_sharded:" << cp_kv_sharded
+                 << ";cp_size:" << effective_cp_size << ";extra_info:" << extra
                  << ";location_spec_info:" << autil::legacy::ToJsonString(location_infos, true)
                  << ";location_spec_groups:" << autil::legacy::ToJsonString(location_groups, true)
                  << ";default_query_type:" << default_query_type_ << ";draft_model_info:" << draft_info;

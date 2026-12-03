@@ -202,6 +202,7 @@ void RdmaClientHostConnections::connectFailed(const std::shared_ptr<::accl::bare
     auto iter = newly_connections_.find(connection);
     if (iter != newly_connections_.end()) {
         newly_connections_.erase(iter);
+        connections_changed_.notify_all();
         RTP_LLM_LOG_INFO("rdma connection to %s:%u disconnect", host_.c_str(), port_);
         return;
     }
@@ -209,6 +210,7 @@ void RdmaClientHostConnections::connectFailed(const std::shared_ptr<::accl::bare
     iter = available_connections_.find(connection);
     if (iter != available_connections_.end()) {
         available_connections_.erase(iter);
+        connections_changed_.notify_all();
         RTP_LLM_LOG_INFO("rdma connection to %s:%u disconnect", host_.c_str(), port_);
         return;
     }
@@ -216,9 +218,11 @@ void RdmaClientHostConnections::connectFailed(const std::shared_ptr<::accl::bare
     iter = busy_connections_.find(connection);
     if (iter != busy_connections_.end()) {
         busy_connections_.erase(iter);
+        connections_changed_.notify_all();
         RTP_LLM_LOG_WARNING("rdma connection to %s:%u disconnect while inuse", host_.c_str(), port_);
         return;
     }
+    connections_changed_.notify_all();
     RTP_LLM_LOG_INFO("rdma connection to %s:%u disconnect", host_.c_str(), port_);
 }
 

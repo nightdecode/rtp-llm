@@ -37,8 +37,12 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                          1),
     fake_stream_poll_ms_(
         normalizeFakeStreamPollMs(autil::EnvUtil::getEnv("RTP_FIFO_FAKE_STREAM_POLL_MS", 10))),
-    decode_barrier_batch_(static_cast<size_t>(
-        std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_BATCH", 0), 0))),
+    decode_barrier_batch_(
+        max_generate_batch_size_ > 0 ?
+            std::min<size_t>(static_cast<size_t>(
+                                 std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_BATCH", 0), 0)),
+                             max_generate_batch_size_) :
+            static_cast<size_t>(std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_BATCH", 0), 0))),
     decode_barrier_timeout_ms_(
         std::max<int64_t>(autil::EnvUtil::getEnv("DSV4_DECODE_BARRIER_TIMEOUT_MS", 600000), 1000)) {
     RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu], "
@@ -705,6 +709,10 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         // No running work can release capacity. Poll PD-held block releases without turning a
         // large retryable queue into a tight malloc/eviction loop.
         cond_.wait_for(lock, std::chrono::milliseconds(100), [this] { return waitPredicate(); });
+    } else if (isDecodeBarrierHolding() && decode_barrier_first_ready_ms_ > 0) {
+        const int64_t elapsed_ms   = autil::TimeUtility::currentTimeInMilliSeconds() - decode_barrier_first_ready_ms_;
+        const int64_t remaining_ms = std::max<int64_t>(1, decode_barrier_timeout_ms_ - elapsed_ms);
+        cond_.wait_for(lock, std::chrono::milliseconds(remaining_ms), [this] { return waitPredicate(); });
     } else {
         cond_.wait(lock, [this] { return waitPredicate(); });
     }
@@ -875,7 +883,8 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     }
 
     if (pd_sep_config_.role_type == RoleType::DECODE && decode_barrier_batch_ > 0) {
-        if (running_streams_.empty() && loading_cache_streams_.empty() && waiting_streams_.empty()) {
+        if (running_streams_.empty() && loading_cache_streams_.empty() && waiting_streams_.empty()
+            && loading_cache_group_queue_.empty() && waiting_group_queue_.empty()) {
             if (decode_barrier_open_ || decode_barrier_first_ready_ms_ != 0) {
                 RTP_LLM_LOG_INFO("[DSV4_DECODE_BARRIER] drained all streams; re-arming barrier (target=%zu)",
                                  decode_barrier_batch_);

@@ -958,7 +958,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
             // pd_decode_linear_tail_only) on both of main's allocation paths.
             const int group_reserve_step =
                 (malloc_info.enable_remove_skipped_blocks && malloc_info.prealloc_reserve_tokens > 0
-                 && config_.group(tag).policy.group_type != CacheGroupType::LINEAR) ?
+                 && config_.group(tag).policy.group_type == CacheGroupType::FULL) ?
                     (reserve_step + malloc_info.prealloc_reserve_tokens) :
                     reserve_step;
             const bool allocated =
@@ -1013,7 +1013,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                 } else {
                     const int cleanup_reserve_step =
                         (malloc_info.prealloc_reserve_tokens > 0
-                         && config_.group(tag).policy.group_type != CacheGroupType::LINEAR) ?
+                         && config_.group(tag).policy.group_type == CacheGroupType::FULL) ?
                             (reserve_step + malloc_info.prealloc_reserve_tokens) :
                             reserve_step;
                     kv_cache_groups_[static_cast<size_t>(group_id)]->removeSkippedBlocks(
@@ -2254,6 +2254,20 @@ size_t CoordinatorCacheManager::freeBlocksNum() const {
         total += pool->freeBlocksNum();
     }
     return total;
+}
+
+size_t CoordinatorCacheManager::minFullGroupFreeBlocksNum() const {
+    size_t      min_free = std::numeric_limits<size_t>::max();
+    bool        saw_full = false;
+    const auto& groups   = config_.topology().groups();
+    for (size_t group_id = 0; group_id < group_block_pools_.size() && group_id < groups.size(); ++group_id) {
+        if (groups[group_id].policy.group_type != CacheGroupType::FULL || !group_block_pools_[group_id]) {
+            continue;
+        }
+        saw_full = true;
+        min_free = std::min(min_free, group_block_pools_[group_id]->freeBlocksNum());
+    }
+    return saw_full ? min_free : 0;
 }
 
 size_t CoordinatorCacheManager::availableBlocksNum() const {

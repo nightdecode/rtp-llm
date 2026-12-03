@@ -885,9 +885,9 @@ class ProcessManager:
         Normal SIGTERM/SIGINT shutdown does NOT call this method; the signal
         handler sets shutdown_requested directly, leaving failure_detected=False.
         """
-        self._mark_service_draining()
-        self.shutdown_requested = True
         self.failure_detected = True
+        self.shutdown_requested = True
+        self._mark_service_draining()
 
     def register_health_check(
         self,

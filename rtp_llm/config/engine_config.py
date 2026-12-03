@@ -306,6 +306,11 @@ def update_worker_addrs(
         )
         if p2p_enabled:
             _validate_p2p_transfer_port(member, p2p_transfer_port)
+            rdma_port = getattr(member, "cache_store_rdma_listen_port", None)
+            if rdma_port is not None and rdma_port != 0 and not _valid_tcp_port(rdma_port):
+                raise ValueError(
+                    f"invalid cache_store_rdma_listen_port={rdma_port} for member {member}"
+                )
             p2p_transfer_ports = p2p_transfer_ports_by_ip.setdefault(member.ip, set())
             if p2p_transfer_port in p2p_transfer_ports:
                 raise ValueError(

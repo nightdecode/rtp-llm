@@ -10,6 +10,7 @@
 #include "autil/LockFreeThreadPool.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <set>
@@ -18,6 +19,149 @@
 namespace rtp_llm {
 
 namespace {
+
+int getP2PConnectRetryTimes() {
+    const char* env = std::getenv("P2P_CONNECTOR_CONNECT_RETRY_TIMES");
+    if (env == nullptr || !*env) {
+        env = std::getenv("CACHE_STORE_CONNECT_RETRY_TIMES");
+    }
+    if (env == nullptr || !*env) {
+        return 3;
+    }
+    char*      end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') {
+        return 3;
+    }
+    return static_cast<int>(std::clamp<long>(val, 0, 10));
+}
+
+int getP2PConnectRetryBackoffMs() {
+    const char* env = std::getenv("P2P_CONNECTOR_CONNECT_RETRY_BACKOFF_MS");
+    if (env == nullptr || !*env) {
+        return 50;
+    }
+    char*      end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') {
+        return 50;
+    }
+    return static_cast<int>(std::clamp<long>(val, 0, 1000));
+}
+
+struct AsyncSendRetryState: public std::enable_shared_from_this<AsyncSendRetryState> {
+    transfer::IKVCacheSenderPtr                                          sender;
+    std::weak_ptr<autil::ThreadPoolBase>                                 pool_weak;
+    transfer::SendRequestPtr                                             send_req;
+    std::shared_ptr<LayerCacheBuffer>                                    buffer_keepalive;
+    std::function<void(transfer::TransferErrorCode, const std::string&)> done_cb;
+    kmonitor::MetricsReporterPtr                                         reporter;
+    std::string                                                          route_layer_key;
+    int                                                                  chunk_id{0};
+    int                                                                  max_retries{0};
+    int                                                                  retry_backoff_ms{50};
+    int64_t                                                              pool_task_start_us{0};
+
+    void finish(transfer::TransferErrorCode ec, const std::string& message) {
+        P2PConnectorMetricsCollector completed_collector;
+        completed_collector.prefill_worker_write_success              = (ec == transfer::TransferErrorCode::OK);
+        completed_collector.prefill_worker_write_send_complete_time_us = currentTimeUs() - pool_task_start_us;
+        if (reporter) {
+            reporter->report<P2PConnectorMetrics, P2PConnectorMetricsCollector>(nullptr, &completed_collector);
+        }
+        auto cb = std::move(done_cb);
+        buffer_keepalive.reset();
+        send_req.reset();
+        if (cb) {
+            cb(ec, message);
+        }
+    }
+
+    void submitAttempt(int attempt) {
+        const auto now_ms = currentTimeMs();
+        if (now_ms >= send_req->deadline_ms) {
+            finish(transfer::TransferErrorCode::TIMEOUT, "send deadline expired in the Prefill worker queue");
+            return;
+        }
+        if (send_req->is_cancelled && send_req->is_cancelled()) {
+            finish(transfer::TransferErrorCode::CANCELLED, "send cancelled before transport submission");
+            return;
+        }
+        send_req->timeout_ms = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
+                                                 std::max<int64_t>(1, send_req->deadline_ms - now_ms));
+
+        auto self = shared_from_this();
+        auto attempt_done_cb = [self, attempt](transfer::TransferErrorCode ec, const std::string& message) {
+            if (ec == transfer::TransferErrorCode::CONNECTION_FAILED && attempt < self->max_retries) {
+                const bool cancelled = self->send_req->is_cancelled && self->send_req->is_cancelled();
+                const auto remaining_ms = self->send_req->deadline_ms - currentTimeMs();
+                auto       pool         = self->pool_weak.lock();
+                if (!cancelled && remaining_ms > 1 && pool) {
+                    const int64_t raw_delay =
+                        static_cast<int64_t>(self->retry_backoff_ms) * (1LL << std::min(attempt, 4));
+                    const int64_t delay_ms = std::min<int64_t>(raw_delay, remaining_ms - 1);
+                    const int     next_attempt = attempt + 1;
+                    RTP_LLM_LOG_WARNING("P2P Prefill send transient CONNECTION_FAILED, scheduling retry %d/%d "
+                                        "after %ldms, route_layer_key=%s chunk_id=%d error=%s",
+                                        next_attempt,
+                                        self->max_retries,
+                                        delay_ms,
+                                        self->route_layer_key.c_str(),
+                                        self->chunk_id,
+                                        message.c_str());
+                    auto retry_task = [self, next_attempt, delay_ms]() {
+                        if (delay_ms > 0) {
+                            const int64_t wake_ms = currentTimeMs() + delay_ms;
+                            while (true) {
+                                if (self->send_req->is_cancelled && self->send_req->is_cancelled()) {
+                                    self->finish(transfer::TransferErrorCode::CANCELLED,
+                                                 "send cancelled while waiting for connection retry");
+                                    return;
+                                }
+                                const int64_t now = currentTimeMs();
+                                if (now >= self->send_req->deadline_ms) {
+                                    self->finish(transfer::TransferErrorCode::TIMEOUT,
+                                                 "send deadline expired while waiting for connection retry");
+                                    return;
+                                }
+                                if (now >= wake_ms || self->pool_weak.expired()) {
+                                    break;
+                                }
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(std::min<int64_t>(10, wake_ms - now)));
+                            }
+                        }
+                        self->submitAttempt(next_attempt);
+                    };
+                    if (pool->pushTask(std::move(retry_task), /*isBlocked=*/false, /*executeWhenFail=*/false)
+                        == autil::ThreadPoolBase::ERROR_NONE) {
+                        return;
+                    }
+                    RTP_LLM_LOG_WARNING("P2P Prefill connection retry enqueue rejected, route_layer_key=%s chunk_id=%d",
+                                        self->route_layer_key.c_str(),
+                                        self->chunk_id);
+                }
+            }
+            self->finish(ec, message);
+        };
+
+        try {
+            sender->send(*send_req, std::move(attempt_done_cb));
+        } catch (const std::exception& e) {
+            RTP_LLM_LOG_WARNING("P2PWorkerPrefillRead async send threw, route_layer_key=%s chunk_id=%d error=%s",
+                                route_layer_key.c_str(),
+                                chunk_id,
+                                e.what());
+            finish(transfer::TransferErrorCode::UNKNOWN, e.what());
+        } catch (...) {
+            RTP_LLM_LOG_WARNING("P2PWorkerPrefillRead async send threw unknown exception, "
+                                "route_layer_key=%s chunk_id=%d",
+                                route_layer_key.c_str(),
+                                chunk_id);
+            finish(transfer::TransferErrorCode::UNKNOWN, "unknown async send exception");
+        }
+    }
+};
 
 std::string describeRoutes(const P2PWorkerRoutePlan& worker_plan) {
     std::string result = "[";
@@ -548,11 +692,17 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
         registerAsyncSendTask(unique_key, task_state);
 
         const int64_t enqueue_time_us = currentTimeUs();
+        std::weak_ptr<autil::ThreadPoolBase> pool_weak = async_sender_pool_;
+        const int max_connect_retries = getP2PConnectRetryTimes();
+        const int connect_retry_backoff_ms = getP2PConnectRetryBackoffMs();
         auto          task            = [sender = sender_,
+                     pool_weak,
                      task_state,
                      done_cb,
                      route_layer_key,
                      chunk_id,
+                     max_connect_retries,
+                     connect_retry_backoff_ms,
                      reporter = metrics_reporter_,
                      communication_timeout_ms = transfer_result->communication_timeout_ms,
                      enqueue_time_us]() mutable {
@@ -586,51 +736,26 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                 send_req_local->timeout_ms = budget_ms;
             }
             const int64_t pool_task_start_us = currentTimeUs();
-            auto measured_done_cb = [done_cb, reporter, pool_task_start_us, buffer_keepalive_local](
-                                        transfer::TransferErrorCode ec, const std::string& message) {
-                // Sender callbacks, including synchronous completion, are the transport completion boundary.
-                P2PConnectorMetricsCollector completed_collector;
-                completed_collector.prefill_worker_write_success = ec == transfer::TransferErrorCode::OK;
-                completed_collector.prefill_worker_write_send_complete_time_us = currentTimeUs() - pool_task_start_us;
-                if (reporter) {
-                    reporter->report<P2PConnectorMetrics, P2PConnectorMetricsCollector>(nullptr, &completed_collector);
-                }
-                (void)buffer_keepalive_local;
-                done_cb(ec, message);
-            };
             auto report_submit = [&] {
                 submit_collector.prefill_worker_write_send_submit_time_us = currentTimeUs() - pool_task_start_us;
                 if (reporter) {
                     reporter->report<P2PConnectorMetrics, P2PConnectorMetricsCollector>(nullptr, &submit_collector);
                 }
             };
-            try {
-                if (currentTimeMs() >= send_req_local->deadline_ms) {
-                    done_cb(transfer::TransferErrorCode::TIMEOUT, "send deadline expired in the Prefill worker queue");
-                    return;
-                }
-                if (send_req_local->is_cancelled && send_req_local->is_cancelled()) {
-                    done_cb(transfer::TransferErrorCode::CANCELLED, "send cancelled before transport submission");
-                    return;
-                }
-                sender->send(*send_req_local, measured_done_cb);
-            } catch (const std::exception& e) {
-                RTP_LLM_LOG_WARNING("P2PWorkerPrefillRead async send threw, route_layer_key=%s chunk_id=%d error=%s",
-                                    route_layer_key.c_str(),
-                                    chunk_id,
-                                    e.what());
-                report_submit();
-                done_cb(transfer::TransferErrorCode::UNKNOWN, e.what());
-                return;
-            } catch (...) {
-                RTP_LLM_LOG_WARNING("P2PWorkerPrefillRead async send threw unknown exception, "
-                                    "route_layer_key=%s chunk_id=%d",
-                                    route_layer_key.c_str(),
-                                    chunk_id);
-                report_submit();
-                done_cb(transfer::TransferErrorCode::UNKNOWN, "unknown async send exception");
-                return;
-            }
+            auto retry_state               = std::make_shared<AsyncSendRetryState>();
+            retry_state->sender            = std::move(sender);
+            retry_state->pool_weak         = std::move(pool_weak);
+            retry_state->send_req          = std::move(send_req_local);
+            retry_state->buffer_keepalive  = std::move(buffer_keepalive_local);
+            retry_state->done_cb           = std::move(done_cb);
+            retry_state->reporter          = std::move(reporter);
+            retry_state->route_layer_key   = route_layer_key;
+            retry_state->chunk_id          = chunk_id;
+            retry_state->max_retries       = max_connect_retries;
+            retry_state->retry_backoff_ms  = connect_retry_backoff_ms;
+            retry_state->pool_task_start_us = pool_task_start_us;
+
+            retry_state->submitAttempt(/*attempt=*/0);
             report_submit();
             const int64_t pool_task_cost_us = currentTimeUs() - pool_task_start_us;
             if (pool_task_cost_us >= 100000) {

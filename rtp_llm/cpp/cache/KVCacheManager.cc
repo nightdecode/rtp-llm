@@ -800,6 +800,10 @@ size_t KVCacheManager::freeBlocksNum() const {
     return coordinator_manager_->freeBlocksNum();
 }
 
+size_t KVCacheManager::minFullGroupFreeBlocksNum() const {
+    return coordinator_manager_->minFullGroupFreeBlocksNum();
+}
+
 size_t KVCacheManager::availableBlocksNum() const {
     return coordinator_manager_->availableBlocksNum();
 }

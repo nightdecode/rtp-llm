@@ -7,6 +7,9 @@
 
 #include "rtp_llm/cpp/disaggregate/cache_store/TimerManager.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace rtp_llm {
 
 bool RdmaMessager::init(MessagerInitParams params) {
@@ -105,6 +108,7 @@ void RdmaMessager::load(const std::shared_ptr<LoadRequest>&                     
     auto load_request = makeLoadRequest(rdma_connection, request);
     if (load_request == nullptr) {
         RTP_LLM_LOG_WARNING("messager client generate load request failed");
+        rdma_client_->recycleConnection(rdma_connection);
         collector->markEnd(false);
         request->callback(false, CacheStoreErrorCode::LoadSendRequestFailed);
         return;
@@ -127,7 +131,9 @@ void RdmaMessager::load(const std::shared_ptr<LoadRequest>&                     
     }
 
     arpc::ANetRPCController* controller = new arpc::ANetRPCController();
-    controller->SetExpireTime(request->timeout_ms);
+    const int expire_time_ms = static_cast<int>(
+        std::clamp<int64_t>(request->timeout_ms, 1, static_cast<int64_t>(std::numeric_limits<int>::max())));
+    controller->SetExpireTime(expire_time_ms);
 
     CacheLoadResponse*                load_response = new CacheLoadResponse;
     RdmaCacheStoreLoadServiceClosure* closure       = new RdmaCacheStoreLoadServiceClosure(rdma_client_,
