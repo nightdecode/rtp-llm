@@ -853,8 +853,8 @@ decorator==5.3.1 \
 deep-ep @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_ep/2.2.1+v0.1.0.ppu2.2.0/deep_ep-2.2.1+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda \
     --hash=sha256:e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda
     # via -r work/requirements.in
-deep-gemm @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/ppu/deep_gemm-1.1.0.dev307%2Bv1.1.0.ppu2.2.0.g4effb76f-cp312-cp312-linux_x86_64.whl#sha256=bd4580df36f08aa92c6e396845310a293ecbbbfa5bdc8a28cac05b2ed6622645 \
-    --hash=sha256:bd4580df36f08aa92c6e396845310a293ecbbbfa5bdc8a28cac05b2ed6622645
+deep-gemm @ https://artlab.alibaba-inc.com/1/pypi/simple/deep-gemm/deep_gemm-1.1.0+v1.1.0.ge2eb25f73190.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=6e09507c1a6c49143d04a4a4d1d21304bc15dd475a65adf914056f9cfe68edd6 \
+    --hash=sha256:6e09507c1a6c49143d04a4a4d1d21304bc15dd475a65adf914056f9cfe68edd6
     # via -r work/requirements.in
 deep-gemm-mega @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/ppu/deep_gemm_mega-2.1.0%2Bppu2.2.0.torch2.11.cu130.r2-cp312-cp312-linux_x86_64.whl#sha256=15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277 \
     --hash=sha256:15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277
@@ -889,8 +889,8 @@ flash-attn @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn/2.
 flash-attn-3 @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn_3/2.8.2+v0.2.0.ppu2.2.0/flash_attn_3-2.8.2+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=2eb7b83c68f6f20a6e543b352237a0e2216c90a216d795ec25bb9f913d67d427 \
     --hash=sha256:2eb7b83c68f6f20a6e543b352237a0e2216c90a216d795ec25bb9f913d67d427
     # via -r work/requirements.in
-flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.0.0+v0.2.0.ppu2.2.0/flash_mla-2.0.0+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=e5394c4a9244bfecc68ad3ec89a6922640d2a11d6eee2e2a1263cad830ff1138 \
-    --hash=sha256:e5394c4a9244bfecc68ad3ec89a6922640d2a11d6eee2e2a1263cad830ff1138
+flash-mla @ https://artlab.alibaba-inc.com/1/pypi/simple/flash-mla/flash_mla-2.1.0+v1.0.0.gbc9adc008c67.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=31eb2fabafb716ba6779251a77702715a59e14a177ebcc753deb5fb68517c673 \
+    --hash=sha256:31eb2fabafb716ba6779251a77702715a59e14a177ebcc753deb5fb68517c673
     # via -r work/requirements.in
 flashinfer-python @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flashinfer_python/0.6.8.post1+v0.2.0.ppu2.2.0/flashinfer_python-0.6.8.post1+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=57c9072c2a41af8d19735c03ae1eb0d0d92bd6f2d5e0154fac44997c00b02031 \
     --hash=sha256:57c9072c2a41af8d19735c03ae1eb0d0d92bd6f2d5e0154fac44997c00b02031
