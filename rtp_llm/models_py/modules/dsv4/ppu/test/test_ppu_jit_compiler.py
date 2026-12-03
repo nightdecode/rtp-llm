@@ -55,6 +55,22 @@ class PpuJitCompilerTest(unittest.TestCase):
         self.assertNotIn("cuda_bf16.h", src)
         self.assertIn("void* src_a, float* src_sfa, int dim0, hggcStream_t stream", src)
 
+    def test_generate_source_hgcc_uses_ppu_bfloat16_header_and_type(self):
+        src = jit._generate_source(
+            includes=('"/tmp/mhc.cuh"',),
+            arg_defs=(
+                ("routed", torch.bfloat16),
+                ("post", torch.float32),
+                ("stream", torch.cuda.Stream),
+            ),
+            template="__return_code = 0;",
+            keys={},
+            compiler="hgcc",
+        )
+        self.assertIn("#include <hggc_bf16.h>", src)
+        self.assertNotIn("cuda_bf16.h", src)
+        self.assertIn("__ppu_bfloat16* routed, float* post, hggcStream_t stream", src)
+
     def test_hash_invalidates_when_local_header_changes(self):
         with tempfile.TemporaryDirectory() as td:
             nested = Path(td) / "nested.cuh"

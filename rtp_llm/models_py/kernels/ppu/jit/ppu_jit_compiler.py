@@ -113,6 +113,10 @@ def _generate_source(
     arg_types = [t for _, t in arg_defs]
     if compiler == "hgcc":
         lines = ["#include <stdint.h>"]
+        if torch.bfloat16 in arg_types:
+            lines.append("#include <hggc_bf16.h>")
+        if torch.float16 in arg_types:
+            lines.append("#include <hggc_fp16.h>")
     else:
         lines = ["#include <cuda_runtime.h>", "#include <stdint.h>"]
         if torch.bfloat16 in arg_types:
@@ -130,8 +134,11 @@ def _generate_source(
         if arg_type not in _TYPE_SPEC:
             raise TypeError(f"Unsupported PPU JIT argument type {arg_type!r} for {arg_name!r}")
         cpp_type = _TYPE_SPEC[arg_type][0]
-        if compiler == "hgcc" and arg_type is torch.cuda.Stream:
-            cpp_type = "hggcStream_t"
+        if compiler == "hgcc":
+            if arg_type is torch.cuda.Stream:
+                cpp_type = "hggcStream_t"
+            elif arg_type is torch.bfloat16:
+                cpp_type = "__ppu_bfloat16*"
         params.append(f"{cpp_type} {arg_name}")
 
     body = _format_template(template, keys)

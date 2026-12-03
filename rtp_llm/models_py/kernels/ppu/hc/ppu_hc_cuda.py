@@ -111,7 +111,7 @@ def try_cuda_hc_post_sum(
                 ("stream", torch.cuda.Stream),
             ),
             template=_POST_SUM_TEMPLATE,
-            compiler="nvcc",
+            compiler="hgcc",
         )
         _POST_SUM_CACHE[key] = runtime
     runtime(*args)
@@ -242,7 +242,7 @@ def try_cuda_pre_norm_quant(
                 ("stream", torch.cuda.Stream),
             ),
             template=_PRE_NORM_QUANT_TEMPLATE,
-            compiler="nvcc",
+            compiler="hgcc",
         )
         _PRE_NORM_QUANT_CACHE[key] = runtime
     runtime(*args)

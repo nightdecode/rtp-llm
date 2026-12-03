@@ -75,12 +75,12 @@
   "sources": {
     "compat/c4_decode_v2.cuh": "e7f00b9572eebf789a2b5aa5b43436fb7d4a07f7c5f33656bfe306e9304ad7ca",
     "compat/fused_norm_rope_v2.cuh": "5fa270749e01cae394a7731565ee97c90a2b5d344a5bdccaa6007d0fca6e6722",
-    "compat/sgl_kernel/tensor.h": "f971fbc9e6740f4d066764e8c88a4d8bacada5a4c607dc1170bc847517f1fcb0",
-    "compat/topk_decode_v1.cuh": "ef1a3f04ad16d206508f503c17f477afc1f78d8cca045f34bd6f6db9345677a1",
+    "compat/sgl_kernel/tensor.h": "29b949e2523f68afd0a24ebac72ea9d67e6894da984bda8f2bd6103b497aae45",
+    "compat/topk_decode_v1.cuh": "937597d32a9abbf8547580ef05f30a3b3c8f4bf10dcec0bf5ab5258da4dff58d",
     "compat/topk_prefill_bf16.cuh": "350b488b170c12ef58dcda8bcb7817ad8986132cd4c5f93205043784448dee6f",
     "csrc/deepseek_v4/c4_v2.cuh": "a07ed538c8826f9f59af8c24d1a201c67c13db87627ccee6ab0953d365def6e2",
     "csrc/deepseek_v4/main_norm_rope.cuh": "3250d52fbc6ed5f46353c3d3550fbbb8c8fdb7bbb5637047e24033d3ac32f193",
-    "csrc/elementwise/silu_and_mul_masked_post_quant_mxfp4.cuh": "09e99851338a96ec99941554d9a7827038169565d3b90d7dae25a3c60c807d7e",
+    "csrc/elementwise/silu_and_mul_masked_post_quant_mxfp4.cuh": "d2f64107a8862493c098cd96c0ddb801b3fff30942ce998a451cf246fb7acd0a",
     "include/sgl_kernel/deepseek_v4/compress_v2.cuh": "df874e1b6c69a37cab6678f97b4fd33cc9f0492c974d53055e727379d90ea371",
     "include/sgl_kernel/deepseek_v4/fp8_utils.cuh": "811b3c3ebe55566ed0c7ad255a698a481a0bd025089946b1ef8603c96f888a58",
     "include/sgl_kernel/math.cuh": "7679e20835c478de20826d9d5266bbf41c22099275ed01f44909a856eca25da1",
@@ -88,7 +88,7 @@
     "include/sgl_kernel/source_location.h": "cd43da52aa20deafdffb0973bed1b101f634c728362aeef06959f0f5700f4973",
     "include/sgl_kernel/tile.cuh": "3702d86f89e98b3a726b1e7afd1a8cf251bedbad6899bb97eab1f8ac6f5db677",
     "include/sgl_kernel/type.cuh": "f70277be81e61c2737875067a0d91f7ca2c7e2f806be1353319273c55a93e6a5",
-    "include/sgl_kernel/utils.cuh": "5c7614629188d9033df55210a8ffa1e1530ece797e5db5f79a3f528423cd4945",
+    "include/sgl_kernel/utils.cuh": "bc63a00bd2c7829f4a3e85e11493fb0a3cdb2ca83b9ad26ab1c1ac2b54ec854c",
     "include/sgl_kernel/utils.h": "d0e4bf235e004b2cc61924b377f57e876ae6988bfadc61c6f0422306f4f17aac",
     "include/sgl_kernel/vec.cuh": "eba7c4cc8ca2e778fcaf37edb309682b46be3f99a3a4933abf848fad9ad1c880",
     "include/sgl_kernel/warp.cuh": "3254a491733811043f923423ea7eefec2d2697311bb520a0553ef3cdb177db57",
@@ -97,6 +97,12 @@
     "compat/c4_decode_store.cuh": "de2e14f5bb41ce8b247c79463b96b4cf3c107cb107f078d600e0df49ef24ccb9",
     "compat/c4_decode_queries_store.cuh": "207fd68295477e0a6dcb90bfa1692d0e86c7b94c1c1586d4821d6937cd97d771",
     "compat/mtp_input_quant.cuh": "c0b28ed3cec65cc2aab2f40d7b7aa3e971408043fab98e8dcd10cf011a066412",
-    "compat/topk_decode_bf16_512.cuh": "72ee194f84c92a92c7694bfd046ccf02ca5f8055e541d115f387186b62e02694"
+    "compat/topk_decode_bf16_512.cuh": "72ee194f84c92a92c7694bfd046ccf02ca5f8055e541d115f387186b62e02694",
+    "compat/hggc_shims/cuda.h": "a1fbfd8fc3d7a14e09adf1f43b004638d97aca2b31b1cbb5c54f0bdb8bc93b76",
+    "compat/hggc_shims/cuda_bf16.h": "f32c1fea334ae013cd790760a244b756dffcb4119bcd4c9b5d9caf094a4fe161",
+    "compat/hggc_shims/cuda_fp16.h": "80975db245f23466b8eb46a115c0d275231dbba70f9f2ec868ff2cd1583b7e54",
+    "compat/hggc_shims/cuda_fp8.h": "adf86a4ed69981a96060730f910b2605c9c5cfb63a4f116cc4a4ba40571b4406",
+    "compat/hggc_shims/cuda_pipeline.h": "0c0187b19c261a09f3cb8d2d58553d2fd830ecde60bc88e077b00678fa10c7b3",
+    "compat/hggc_shims/cuda_runtime.h": "5b615553356b1ef95536f6a165ff65f66d460e5a69ab4b6c3d081f36ab7424b1"
   }
 }

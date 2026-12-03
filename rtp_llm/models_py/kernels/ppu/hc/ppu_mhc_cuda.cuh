@@ -1,12 +1,25 @@
 #pragma once
 
+#ifdef USE_HGGC
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
+#include <math.h>
+#include <stdint.h>
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#endif
 
 namespace ppu_mhc_cuda {
+
+#ifdef USE_HGGC
+using __nv_bfloat16 = __ppu_bfloat16;
+using __nv_bfloat162 = __ppu_bfloat162;
+#endif
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     v += __shfl_xor_sync(0xffffffff, v, 16);
@@ -27,10 +40,17 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 }
 
 __device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+#ifdef USE_HGGC
+    __hg_fp8x2_storage_t lo =
+        __hg_cvt_float2_to_fp8x2(make_float2(a, b), __HG_SATFINITE, __HG_E4M3);
+    __hg_fp8x2_storage_t hi =
+        __hg_cvt_float2_to_fp8x2(make_float2(c, d), __HG_SATFINITE, __HG_E4M3);
+#else
     __nv_fp8x2_storage_t lo =
         __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
     __nv_fp8x2_storage_t hi =
         __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
+#endif
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 

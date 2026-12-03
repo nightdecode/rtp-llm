@@ -46,6 +46,15 @@ struct alignas(16) SiluMulMxfp4Params {
 
 __device__ __forceinline__ uint32_t
 pack_4xe2m1x2(float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7) {
+#ifdef USE_HGGC
+  uint8_t b0, b1, b2, b3;
+  asm("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n" : "=c"(b0) : "f"(q1), "f"(q0));
+  asm("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n" : "=c"(b1) : "f"(q3), "f"(q2));
+  asm("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n" : "=c"(b2) : "f"(q5), "f"(q4));
+  asm("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n" : "=c"(b3) : "f"(q7), "f"(q6));
+  return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+         (static_cast<uint32_t>(b2) << 16) | (static_cast<uint32_t>(b3) << 24);
+#else
   uint32_t packed;
   asm volatile(
       "{\n\t"
@@ -59,6 +68,7 @@ pack_4xe2m1x2(float q0, float q1, float q2, float q3, float q4, float q5, float 
       : "=r"(packed)
       : "f"(q0), "f"(q1), "f"(q2), "f"(q3), "f"(q4), "f"(q5), "f"(q6), "f"(q7));
   return packed;
+#endif
 }
 
 template <bool kApplySwigluLimit>
@@ -115,17 +125,36 @@ __device__ __forceinline__ void e8m0_scale(float absmax, float& quant_scale, uin
 }
 
 __device__ __forceinline__ void cp_async_16B(void* smem_dst, const void* gmem_src) {
+#ifdef USE_HGGC
+  uint32_t smem_addr;
+  asm volatile(
+      "{ .reg .u64 u64addr;\n\t"
+      "  ppu.cvta.to.shared.u64 u64addr, %1;\n\t"
+      "  ppu.cvt.u32.u64 %0, u64addr; }\n"
+      : "=r"(smem_addr)
+      : "l"(smem_dst));
+  asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_src));
+#else
   const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_src));
+#endif
 }
 
 __device__ __forceinline__ void cp_async_commit_group() {
+#ifdef USE_HGGC
+  asm volatile("ppu.cp.async.commit_group;\n" ::);
+#else
   asm volatile("cp.async.commit_group;\n" ::);
+#endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
+#ifdef USE_HGGC
+  asm volatile("ppu.cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#else
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
 }
 
 template <int kBlockN, bool kApplySwigluLimit, int kStages, bool kSwizzle, bool kIsFullBlock>

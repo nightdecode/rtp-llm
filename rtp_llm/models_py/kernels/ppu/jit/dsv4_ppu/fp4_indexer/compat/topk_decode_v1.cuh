@@ -101,9 +101,18 @@ SGL_DEVICE uint32_t extract_exact_bin_v3(float x) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-// cp.async PTX helpers
+// cp.async PTX / PPU TIX helpers
 SGL_DEVICE void cp_async_cg_shared_global_16(void* smem_dst, const void* global_src) {
   uint32_t dst;
+#ifdef USE_HGGC
+  asm volatile(
+      "{ .reg .u64 u64addr;\n\t"
+      "  ppu.cvta.to.shared.u64 u64addr, %1;\n\t"
+      "  ppu.cvt.u32.u64 %0, u64addr; }\n"
+      : "=r"(dst)
+      : "l"(smem_dst));
+  asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(global_src));
+#else
   asm volatile(
       "{ .reg .u64 u64addr;\n\t"
       "  cvta.to.shared.u64 u64addr, %1;\n\t"
@@ -111,18 +120,31 @@ SGL_DEVICE void cp_async_cg_shared_global_16(void* smem_dst, const void* global_
       : "=r"(dst)
       : "l"(smem_dst));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(global_src));
+#endif
 }
 
 SGL_DEVICE void cp_async_commit() {
+#ifdef USE_HGGC
+  asm volatile("ppu.cp.async.commit_group;\n");
+#else
   asm volatile("cp.async.commit_group;");
+#endif
 }
 SGL_DEVICE void cp_async_wait_all() {
+#ifdef USE_HGGC
+  asm volatile("ppu.cp.async.wait_group 0;\n" ::: "memory");
+#else
   asm volatile("cp.async.wait_all;");
+#endif
 }
 // Wait until at most kKeep prior cp.async groups remain in flight.
 template <uint32_t kKeep>
 SGL_DEVICE void cp_async_wait_group() {
+#ifdef USE_HGGC
+  asm volatile("ppu.cp.async.wait_group %0;\n" ::"n"(kKeep) : "memory");
+#else
   asm volatile("cp.async.wait_group %0;" ::"n"(kKeep) : "memory");
+#endif
 }
 
 struct RegisterTopKSmem {

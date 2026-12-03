@@ -1,0 +1,29 @@
+#pragma once
+#include <hggc_runtime.h>
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 13000
+#endif
+#ifndef __grid_constant__
+#define __grid_constant__
+#endif
+using cudaError_t = hggcError_t;
+using cudaStream_t = hggcStream_t;
+using cudaDeviceProp = hggcDeviceProp;
+inline constexpr auto cudaSuccess = hggcSuccess;
+#define cudaStreamPerThread hggcStreamPerThread
+#define cudaGetErrorString hggcGetErrorString
+#define cudaGetLastError hggcGetLastError
+#define cudaLaunchKernel hggcLaunchKernel
+#define cudaMemcpyAsync hggcMemcpyAsync
+#define cudaMemcpyHostToDevice hggcMemcpyHostToDevice
+#define cudaMemcpyDeviceToHost hggcMemcpyDeviceToHost
+#define cudaDeviceGetAttribute hggcDeviceGetAttribute
+#define cudaDevAttrMultiProcessorCount hggcDevAttrMultiProcessorCount
+#define cudaDevAttrComputeCapabilityMajor hggcDevAttrComputeCapabilityMajor
+#define cudaDevAttrComputeCapabilityMinor hggcDevAttrComputeCapabilityMinor
+#define cudaGetDeviceProperties hggcGetDeviceProperties
+#define cudaRuntimeGetVersion hggcRuntimeGetVersion
+#define cudaFuncSetAttribute hggcFuncSetAttribute
+#define cudaFuncAttributeMaxDynamicSharedMemorySize hggcFuncAttributeMaxDynamicSharedMemorySize
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hggcOccupancyMaxActiveBlocksPerMultiprocessor
+#define cudaOccupancyAvailableDynamicSMemPerBlock hggcOccupancyAvailableDynamicSMemPerBlock

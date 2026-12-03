@@ -271,9 +271,11 @@ struct LaunchKernel {
   }
 
   auto enable_pdl(bool enabled = true) -> LaunchKernel& {
-#ifdef USE_ROCM
+#if defined(USE_ROCM) || defined(USE_HGGC)
     (void)enabled;
+#if defined(USE_ROCM)
     m_config.numAttrs = 0;
+#endif
 #else
     if (enabled) {
       auto& attr = m_attrs[m_config.numAttrs++];
@@ -286,7 +288,7 @@ struct LaunchKernel {
   }
 
   auto enable_cluster(dim3 cluster_dim) -> LaunchKernel& {
-#ifdef USE_ROCM
+#if defined(USE_ROCM) || defined(USE_HGGC)
     (void)cluster_dim;
 #else
     auto& attr = m_attrs[m_config.numAttrs++];
@@ -308,12 +310,34 @@ struct LaunchKernel {
         m_config.stream,
         std::forward<Args>(args)...);
     RuntimeDeviceCheck(m_location);
+#elif defined(USE_HGGC)
+    kernel<<<m_config.gridDim, m_config.blockDim, m_config.dynamicSmemBytes, m_config.stream>>>(
+        std::forward<Args>(args)...);
+    RuntimeDeviceCheck(m_location);
 #else
     RuntimeDeviceCheck(::cudaLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...), m_location);
 #endif
   }
 
  private:
+#ifdef USE_HGGC
+  struct LaunchConfig {
+    dim3 gridDim;
+    dim3 blockDim;
+    std::size_t dynamicSmemBytes;
+    cudaStream_t stream;
+  };
+  static auto s_make_config(
+      dim3 grid_dim,
+      dim3 block_dim,
+      cudaStream_t stream,
+      std::size_t smem) -> LaunchConfig {
+    return LaunchConfig{grid_dim, block_dim, smem, stream};
+  }
+
+  LaunchConfig m_config;
+  const DebugInfo m_location;
+#else
   static auto s_make_config(  // Make a config for kernel launch
       dim3 grid_dim,
       dim3 block_dim,
@@ -331,6 +355,7 @@ struct LaunchKernel {
   cudaLaunchConfig_t m_config;
   const DebugInfo m_location;
   cudaLaunchAttribute m_attrs[2];
+#endif
 };
 
 }  // namespace host
