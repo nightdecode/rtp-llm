@@ -1816,7 +1816,13 @@ def _generate_ppu_dense_gemm_warmup_m_grid(
     every empirical transition plus wave boundaries keeps warmup fast while
     preventing post-health hgcc compilations on arbitrary non-pow2 prompts.
     """
-    max_m = min(max(int(max_m), 0), _DENSE_GEMM_HEURISTIC_SCAN_LIMIT)
+    raw_cap = os.environ.get("DSV4_PPU_DENSE_GEMM_WARMUP_MAX_M", "16384").strip()
+    try:
+        warmup_cap = int(raw_cap) if raw_cap else 16384
+    except ValueError:
+        warmup_cap = 16384
+    warmup_cap = min(max(warmup_cap, 1), _DENSE_GEMM_HEURISTIC_SCAN_LIMIT)
+    max_m = min(max(int(max_m), 0), warmup_cap)
     if max_m <= 0:
         return ()
     num_sms = max(int(num_sms), 1)
@@ -2748,8 +2754,16 @@ def _launch_dummy_ppu_mhc_tilelang(
         y_norm, post_norm, comb_norm = module.pre_norm(
             residual, dummy_norm, tp_size=1, tp_rank=0
         )
+        if hasattr(module, "pre_norm_quantized"):
+            pre_q_out = module.pre_norm_quantized(
+                residual, dummy_norm, scale_ue8m0=False
+            )
+            del pre_q_out
         del dummy_norm, y_norm, post_norm, comb_norm
     post_out = module.post(y, residual, post, comb)
+    if getattr(module, "_fuse_moe_sum", False) and hasattr(module, "post_moe_sum"):
+        post_sum_out = module.post_moe_sum(y, y, residual, post, comb)
+        del post_sum_out
     del residual, y, post, comb, post_out
 
 
@@ -3032,6 +3046,7 @@ def _collect_ppu_extra_warmup_targets(model: Any) -> dict[str, Any]:
     targets: dict[str, Any] = {
         "prefill_w4a8_normal": None,
         "decode_w4a8_masked": None,
+        "decode_gc_moe_w4a8": None,
         "decode_hc_head": None,
         "fp4_indexer": None,
     }
@@ -3047,6 +3062,11 @@ def _collect_ppu_extra_warmup_targets(model: Any) -> dict[str, Any]:
             and targets["decode_w4a8_masked"] is None
         ):
             targets["decode_w4a8_masked"] = module
+        elif (
+            cls_name == "PpuGCMoEW4A8Strategy"
+            and targets["decode_gc_moe_w4a8"] is None
+        ):
+            targets["decode_gc_moe_w4a8"] = module
         elif (
             cls_name == "PpuDecodeHCHead"
             and targets["decode_hc_head"] is None
@@ -3278,6 +3298,38 @@ def _warmup_ppu_fp4_cp_sharded(device: torch.device) -> None:
     _sync_cuda(device)
 
 
+def _warmup_ppu_decode_gc_moe_w4a8(strategy: Any, device: torch.device) -> None:
+    """Warm up local Triton input-packing JIT for PpuGCMoEW4A8Strategy (no EP collective)."""
+    from types import SimpleNamespace
+    from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_gc_moe_w4a8 import (
+        pack_ppu_gc_moe_w4a8_inputs,
+    )
+
+    cfg = strategy.cfg
+    hidden = int(cfg.dim)
+    topk = int(cfg.n_activated_experts)
+    if hidden <= 0 or topk <= 0:
+        return
+    rows = 2
+    ws = SimpleNamespace(
+        num_max_tokens_per_rank=rows,
+        hidden=hidden,
+        num_topk=topk,
+        x=torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device),
+        x_sf=torch.empty((rows,), dtype=torch.float32, device=device),
+        topk_idx=torch.empty((rows, topk), dtype=torch.int64, device=device),
+        topk_weights=torch.empty((rows, topk), dtype=torch.float32, device=device),
+    )
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    ids = torch.zeros((rows, topk), dtype=torch.int64, device=device)
+    weights = torch.ones((rows, topk), dtype=torch.float32, device=device)
+    valid = torch.ones((rows,), dtype=torch.int32, device=device)
+    pack_ppu_gc_moe_w4a8_inputs(x, ids, weights, ws)
+    pack_ppu_gc_moe_w4a8_inputs(x, ids, weights, ws, active_token_mask=valid)
+    del ws, x, ids, weights, valid
+    _sync_cuda(device)
+
+
 def _warmup_ppu_prefill_hc_pre_quant(device: torch.device) -> None:
     from rtp_llm.models_py.modules.dsv4 import tilelang_kernels  # noqa: F401
     from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_pre_quant import (
@@ -3356,10 +3408,13 @@ def warmup_ppu_dsv4_extra_jit(
         and lm_head_weight.ndim == 2
         and lm_head_weight.dtype == torch.bfloat16
     )
+    has_prefill_hc_pre_quant = not bool(is_decode_role)
     if (
         targets["prefill_w4a8_normal"] is None
         and targets["decode_w4a8_masked"] is None
+        and targets["decode_gc_moe_w4a8"] is None
         and targets["decode_hc_head"] is None
+        and not has_prefill_hc_pre_quant
         and not has_fp4_cp_sharded
         and not has_lm_head
     ):
@@ -3370,7 +3425,9 @@ def warmup_ppu_dsv4_extra_jit(
         bool(is_decode_role),
         targets["prefill_w4a8_normal"] is not None,
         targets["decode_w4a8_masked"] is not None,
+        targets["decode_gc_moe_w4a8"] is not None,
         targets["decode_hc_head"] is not None,
+        has_prefill_hc_pre_quant,
         has_fp4_cp_sharded,
         tuple(lm_head_weight.shape) if has_lm_head else None,
         str(device),
@@ -3381,12 +3438,14 @@ def warmup_ppu_dsv4_extra_jit(
     rank = _dist_rank()
     if rank == 0:
         logging.info(
-            "[DSV4 PPUExtra] JIT warmup start: is_decode=%s prefill_w4a8=%s "
-            "fp4_cp_sharded=%s decode_w4a8=%s decode_hc_head=%s decode_lm_head=%s max_m=%d",
+            "[DSV4 PPUExtra] JIT warmup start: is_decode=%s prefill_w4a8=%s prefill_hc_pre_quant=%s "
+            "fp4_cp_sharded=%s decode_w4a8=%s decode_gc_moe=%s decode_hc_head=%s decode_lm_head=%s max_m=%d",
             bool(is_decode_role),
             targets["prefill_w4a8_normal"] is not None,
+            has_prefill_hc_pre_quant,
             has_fp4_cp_sharded,
             targets["decode_w4a8_masked"] is not None,
+            targets["decode_gc_moe_w4a8"] is not None,
             targets["decode_hc_head"] is not None,
             has_lm_head,
             int(max_m),
@@ -3395,11 +3454,14 @@ def warmup_ppu_dsv4_extra_jit(
     def _run_warmup_launches() -> None:
         if targets["prefill_w4a8_normal"] is not None:
             _warmup_ppu_prefill_w4a8_normal(targets["prefill_w4a8_normal"], device)
+        if has_prefill_hc_pre_quant:
             _warmup_ppu_prefill_hc_pre_quant(device)
         if has_fp4_cp_sharded:
             _warmup_ppu_fp4_cp_sharded(device)
         if targets["decode_w4a8_masked"] is not None:
             _warmup_ppu_decode_w4a8_masked(targets["decode_w4a8_masked"], device)
+        if targets["decode_gc_moe_w4a8"] is not None:
+            _warmup_ppu_decode_gc_moe_w4a8(targets["decode_gc_moe_w4a8"], device)
         if has_lm_head:
             _warmup_ppu_decode_lm_head(lm_head_weight, max_m=max_m, device=device)
         if targets["decode_hc_head"] is not None:

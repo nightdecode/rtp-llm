@@ -14,6 +14,7 @@ import hashlib
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence, Tuple
 
@@ -139,6 +140,16 @@ def _generate_source(
     lines.append("    int __return_code = 0;")
     for raw_line in body.splitlines():
         lines.append(f"    {raw_line}" if raw_line else "")
+    if compiler == "hgcc":
+        lines.append("    if (__return_code == 0) {")
+        lines.append("        hggcError_t __launch_err = hggcGetLastError();")
+        lines.append("        if (__launch_err != hggcSuccess) { __return_code = static_cast<int>(__launch_err); }")
+        lines.append("    }")
+    else:
+        lines.append("    if (__return_code == 0) {")
+        lines.append("        cudaError_t __launch_err = cudaGetLastError();")
+        lines.append("        if (__launch_err != cudaSuccess) { __return_code = static_cast<int>(__launch_err); }")
+        lines.append("    }")
     lines.append("    return __return_code;")
     lines.append("}")
     lines.append("")
@@ -214,14 +225,47 @@ def _compiler_flags(
     return tuple(flags)
 
 
+_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+
+
+def _hash_header_recursive(
+    header_path: Path,
+    include_dirs: Sequence[Path],
+    visited: set[Path],
+    hasher: "hashlib._Hash",
+) -> None:
+    try:
+        resolved = header_path.resolve()
+    except OSError:
+        resolved = header_path
+    if resolved in visited or not resolved.is_file():
+        return
+    visited.add(resolved)
+    content = resolved.read_bytes()
+    hasher.update(str(resolved).encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(content)
+    hasher.update(b"\0")
+    text = content.decode("utf-8", errors="ignore")
+    search_dirs = (resolved.parent, *include_dirs)
+    for rel_inc in _LOCAL_INCLUDE_RE.findall(text):
+        rel_path = Path(rel_inc)
+        candidates = [rel_path] if rel_path.is_absolute() else [d / rel_path for d in search_dirs]
+        for candidate in candidates:
+            if candidate.is_file():
+                _hash_header_recursive(candidate, include_dirs, visited, hasher)
+                break
+
+
 def _hash_build_inputs(
     compiler_bin: str,
     flags: Sequence[str],
     source: str,
     includes: Sequence[str],
+    include_dirs: Sequence[str] = (),
 ) -> str:
     hasher = hashlib.sha256()
-    hasher.update(b"rtp_ppu_jit_v1\0")
+    hasher.update(b"rtp_ppu_jit_v2\0")
     hasher.update(compiler_bin.encode("utf-8"))
     hasher.update(b"\0")
     for flag in flags:
@@ -229,14 +273,19 @@ def _hash_build_inputs(
         hasher.update(b"\0")
     hasher.update(source.encode("utf-8"))
     hasher.update(b"\0")
+    search_dirs = tuple(Path(d) for d in include_dirs)
+    visited: set[Path] = set()
     for inc in includes:
         path_str = inc.strip().strip('"')
         inc_path = Path(path_str)
         if inc_path.is_file():
-            hasher.update(path_str.encode("utf-8"))
-            hasher.update(b"\0")
-            hasher.update(inc_path.read_bytes())
-            hasher.update(b"\0")
+            _hash_header_recursive(inc_path, search_dirs, visited, hasher)
+        else:
+            for d in search_dirs:
+                candidate = d / path_str
+                if candidate.is_file():
+                    _hash_header_recursive(candidate, search_dirs, visited, hasher)
+                    break
     return hasher.hexdigest()
 
 
@@ -311,7 +360,9 @@ def compile_and_load(
     source = _generate_source(
         normalized_includes, normalized_arg_defs, template, keys, compiler=compiler
     )
-    digest = _hash_build_inputs(compiler_bin, flags, source, normalized_includes)
+    digest = _hash_build_inputs(
+        compiler_bin, flags, source, normalized_includes, include_dirs=include_dirs
+    )
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "kernel"
     cache_root = _cache_root()
@@ -326,9 +377,9 @@ def compile_and_load(
             fcntl.flock(fd, fcntl.LOCK_EX)
             if not so_path.is_file():
                 kernel_dir.mkdir(parents=True, exist_ok=True)
-                pid = os.getpid()
-                src_path = kernel_dir / f"kernel.{pid}.cu"
-                tmp_so = kernel_dir / f"kernel.{pid}.so"
+                unique_tag = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
+                src_path = kernel_dir / f"kernel.{unique_tag}.cu"
+                tmp_so = kernel_dir / f"kernel.{unique_tag}.so"
                 src_path.write_text(source, encoding="utf-8")
                 cmd = [compiler_bin, str(src_path), "-o", str(tmp_so), *flags]
                 result = subprocess.run(

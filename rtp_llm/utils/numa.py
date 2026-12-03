@@ -34,6 +34,30 @@ def available_memory_nodes(
     raise RuntimeError("Mems_allowed_list is missing from /proc/self/status")
 
 
+_MPOL_DEFAULT = 0
+
+
+def _get_current_mempolicy():
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return None
+    get_mempolicy = libnuma.get_mempolicy
+    get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    get_mempolicy.restype = ctypes.c_long
+    mode = ctypes.c_int(_MPOL_DEFAULT)
+    if get_mempolicy(ctypes.byref(mode), None, 0, None, 0) != 0:
+        return None
+    # Lower 16 bits carry the policy mode (upper bits are optional mode flags).
+    return int(mode.value) & 0xFFFF
+
+
 def _set_interleave(nodes: Set[int]) -> None:
     libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
     set_mempolicy = libnuma.set_mempolicy
@@ -65,6 +89,10 @@ def configure_numa_interleave() -> None:
         return
     try:
         if configured is None:
+            # Respect an explicit external NUMA policy (e.g. `numactl --membind`).
+            current_policy = _get_current_mempolicy()
+            if current_policy is not None and current_policy != _MPOL_DEFAULT:
+                return
             nodes = available_memory_nodes()
             if len(nodes) != 2:
                 return

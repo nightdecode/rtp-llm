@@ -132,12 +132,18 @@ class ArmCpuImpl(CpuImpl):
 
 class GpuImpl(DeviceBase):
     def __init__(self):
-        # Avoid CPU thread oversubscription across accelerator workers.
-        torch.set_num_threads(1)
+        # Avoid CPU thread oversubscription across accelerator workers while
+        # respecting explicit operator overrides via OMP_NUM_THREADS / TORCH_NUM_THREADS.
+        explicit_threads = (
+            os.environ.get("TORCH_NUM_THREADS") or os.environ.get("OMP_NUM_THREADS") or ""
+        ).strip()
+        if not explicit_threads:
+            torch.set_num_threads(1)
         logging.info(
-            "Set PyTorch CPU intra-op threads to %d for %s",
+            "PyTorch CPU intra-op threads=%d for %s (explicit_env=%r)",
             torch.get_num_threads(),
             type(self).__name__,
+            explicit_threads,
         )
         super().__init__()
 

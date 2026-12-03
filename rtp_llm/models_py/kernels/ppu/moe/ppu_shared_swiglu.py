@@ -14,7 +14,7 @@ import triton.language as tl
 def _shared_swiglu(
     gateup,
     output,
-    SIZE: tl.constexpr,
+    SIZE,
     H: tl.constexpr,
     LIMIT: tl.constexpr,
     BLOCK: tl.constexpr,

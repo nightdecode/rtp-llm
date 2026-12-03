@@ -90,6 +90,7 @@ def _mhc_pre_big_fuse(
                         # Preserve the explicit atomic backend's BF16 boundary.
                         mixes[j] = T.cast(T.cast(mixes[j], T.bfloat16), T.float32)
                 T.copy(mixes, mixes_shared, disable_tma=True)
+                T.sync_threads()
 
                 for j in T.Parallel(mhc_mult):
                     pre_mix_shared[j] = (

@@ -43,20 +43,21 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
     const int32_t* __restrict__ row_starts,
     const int32_t* __restrict__ row_ends,
     int32_t* __restrict__ out_indices,
-    int64_t score_stride) {
+    int64_t score_stride,
+    int32_t score_cols) {
   const uint32_t row = blockIdx.x;
   const uint32_t tx = threadIdx.x;
   const uint32_t lane = tx & 31u;
   const uint32_t warp = tx >> 5;
 
-  const int32_t rstart = row_starts[row];
-  const int32_t rend = row_ends[row];
-  const uint32_t length = rend > rstart ? static_cast<uint32_t>(rend - rstart) : 0u;
+  const int32_t rstart = max(0, min(row_starts[row], score_cols));
+  const int32_t rend = max(rstart, min(row_ends[row], score_cols));
+  const uint32_t length = static_cast<uint32_t>(rend - rstart);
   const __nv_bfloat16* row_scores = scores + static_cast<int64_t>(row) * score_stride + rstart;
   int32_t* row_out = out_indices + static_cast<int64_t>(row) * kTopK;
 
   if (length <= kTopK) {
-    row_out[tx] = (tx < length) ? static_cast<int32_t>(tx) : -1;
+    row_out[tx] = (tx < length) ? (rstart + static_cast<int32_t>(tx)) : -1;
     return;
   }
 
@@ -206,11 +207,16 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
   const uint32_t base_eq_out = s_above_hi + s_above_lo;
   const uint32_t need_eq = kTopK - base_eq_out;
 
-  // Pass 3: emit hi_thr elements strictly above or equal to exact 16-bit BF16 threshold.
+  // Pass 3: emit hi_thr elements strictly above exact 16-bit BF16 threshold,
+  // and deterministically select the lowest-index boundary ties via block-wide
+  // prefix scan (identical across TP/CP ranks regardless of warp scheduling).
+  uint32_t eq_emitted = 0u;
 #pragma unroll
   for (int c = 0; c < kChunks; ++c) {
     const uint32_t chunk_base = static_cast<uint32_t>(c) * 4096u;
     const uint32_t gbase = chunk_base + tx * 8u;
+    uint32_t eq_cnt = 0u;
+    uint8_t eq_mask = 0u;
     if (gbase < length) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -224,8 +230,8 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
               const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
               if (pos < kTopK) s_out[pos] = static_cast<int32_t>(i0);
             } else if (k0 == full_thr) {
-              const uint32_t pos = atomicAdd(&s_cnt_eq, 1u);
-              if (pos < need_eq) s_out[base_eq_out + pos] = static_cast<int32_t>(i0);
+              eq_mask |= static_cast<uint8_t>(1u << (2 * j));
+              ++eq_cnt;
             }
           }
         }
@@ -236,12 +242,38 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
               const uint32_t pos = atomicAdd(&s_cnt_gt, 1u);
               if (pos < kTopK) s_out[pos] = static_cast<int32_t>(i1);
             } else if (k1 == full_thr) {
-              const uint32_t pos = atomicAdd(&s_cnt_eq, 1u);
-              if (pos < need_eq) s_out[base_eq_out + pos] = static_cast<int32_t>(i1);
+              eq_mask |= static_cast<uint8_t>(1u << (2 * j + 1));
+              ++eq_cnt;
             }
           }
         }
       }
+    }
+    if (need_eq > 0u && eq_emitted < need_eq) {
+      const uint32_t w_inc = warp_scan_inc(eq_cnt, lane);
+      if (lane == 31u) s_warp_sum[warp] = w_inc;
+      __syncthreads();
+      if (warp == 0u) {
+        uint32_t ws = (lane < kWarps) ? s_warp_sum[lane] : 0u;
+        ws = warp_scan_inc(ws, lane);
+        if (lane < kWarps) s_warp_sum[lane] = ws;
+      }
+      __syncthreads();
+      const uint32_t chunk_eq_total = s_warp_sum[kWarps - 1u];
+      if (eq_mask != 0u) {
+        uint32_t eq_pos = eq_emitted + ((warp > 0u) ? s_warp_sum[warp - 1u] : 0u) + (w_inc - eq_cnt);
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+          if (eq_mask & (1u << b)) {
+            if (eq_pos < need_eq) {
+              s_out[base_eq_out + eq_pos] = static_cast<int32_t>(gbase + static_cast<uint32_t>(b));
+            }
+            ++eq_pos;
+          }
+        }
+      }
+      eq_emitted += chunk_eq_total;
+      __syncthreads();
     }
   }
   __syncthreads();
@@ -265,7 +297,7 @@ __global__ __launch_bounds__(kThreads, 4) void fast_topk512_bf16_kernel(
       val = take_min ? min(val, other) : max(val, other);
     }
   }
-  row_out[tx] = val;
+  row_out[tx] = rstart + val;
 }
 
 }  // namespace fast_topk512
@@ -298,27 +330,28 @@ struct FastTopKDecodeBF16Kernel {
     const auto* ends_ptr = static_cast<const int32_t*>(row_ends.data_ptr());
     auto* out_ptr = static_cast<int32_t*>(out_indices.data_ptr());
 
+    const int32_t score_cols_i32 = static_cast<int32_t>(score_cols);
     if (score_cols <= 4096) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<1>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<1>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else if (score_cols <= 8192) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<2>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<2>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else if (score_cols <= 12288) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<3>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<3>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else if (score_cols <= 16384) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<4>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<4>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else if (score_cols <= 20480) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<5>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<5>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else if (score_cols <= 24576) {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<6>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<6>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     } else {
       LaunchKernel(batch_size, fast_topk512::kThreads, device_.unwrap())(
-          fast_topk512::fast_topk512_bf16_kernel<8>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride);
+          fast_topk512::fast_topk512_bf16_kernel<8>, scores_ptr, starts_ptr, ends_ptr, out_ptr, score_stride, score_cols_i32);
     }
   }
 };

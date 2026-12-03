@@ -26,14 +26,14 @@ def _route_gather_sum_kernel(
     K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     for k0 in range(0, K, BLOCK):
         cols = k0 + col
         mask = cols < K
         acc = tl.zeros((BLOCK,), dtype=tl.float32)
         for s in tl.static_range(TOPK):
-            row = tl.load(output_index + token * stride_oidx + s)
+            row = tl.load(output_index + token * stride_oidx + s).to(tl.int64)
             if row >= 0:
                 acc += tl.load(down + row * stride_down + cols, mask, 0.0).to(tl.float32)
         tl.store(out + token * stride_out + cols, acc, mask)

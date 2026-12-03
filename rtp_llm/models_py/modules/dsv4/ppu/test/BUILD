@@ -57,6 +57,19 @@ py_test(
     data = ["//rtp_llm/models_py:ppu_sources"],
 )
 
+py_test(
+    name = "ppu_jit_compiler_test",
+    srcs = ["test_ppu_jit_compiler.py"],
+    main = "test_ppu_jit_compiler.py",
+    data = ["//rtp_llm/models_py:ppu_sources"],
+    deps = ["//rtp_llm/models_py:models", "//rtp_llm:testlib"] + select({"@//:using_ppu": [":ppu_test_runtime"], "//conditions:default": []}),
+    tags = ["manual", "ppu"],
+    target_compatible_with = select({
+        "@//:using_ppu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 [py_test(
     name = name + "_test",
     srcs = ["test_" + name + ".py"],
@@ -68,7 +81,7 @@ py_test(
         "@//:using_ppu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-) for name in ["mega_moe_contract", "mtp_input", "decode_metadata_graph", "decode_state_slots"]]
+) for name in ["mega_moe_contract", "mtp_input", "decode_metadata_graph", "decode_state_slots", "ppu_lm_head", "ppu_mhc_cuda", "ppu_task_b_opts"]]
 
 py_test(
     name = "decode_fusions_test",

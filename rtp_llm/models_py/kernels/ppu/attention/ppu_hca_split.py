@@ -137,12 +137,15 @@ def _get_hca_scratch(device, tokens):
         # Large prefill chunks use transient scratch to avoid pinning giant buffers.
         return torch.empty((tokens, 512), device=device, dtype=torch.float32)
     buf = _SCRATCH_BY_DEVICE.get(device)
-    if buf is not None and buf.shape[0] >= tokens:
+    if buf is not None:
         return buf[:tokens]
     if torch.cuda.is_current_stream_capturing():
         return torch.empty((tokens, 512), device=device, dtype=torch.float32)
-    cap = max(tokens, 512)
-    buf = torch.empty((cap, 512), device=device, dtype=torch.float32)
+    # Allocate full persistent capacity once and never replace it, so CUDA Graphs
+    # that capture a slice of this buffer never suffer a reallocation UAF.
+    buf = torch.empty(
+        (_PERSISTENT_SCRATCH_MAX_TOKENS, 512), device=device, dtype=torch.float32
+    )
     _SCRATCH_BY_DEVICE[device] = buf
     return buf[:tokens]
 

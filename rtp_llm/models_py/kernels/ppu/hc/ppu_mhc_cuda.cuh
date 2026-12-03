@@ -74,10 +74,11 @@ __global__ void splitcta_pre_norm_quant_ieee(
         __shared__ float s_m[20];
         __shared__ float s_sq;
         constexpr int SUB = (WARPS >= 8) ? 8 : 4;
-        if (tid < 21 * SUB) {
-            const int o = tid / SUB;
-            const int sub = tid % SUB;
-            float acc = 0.0f;
+        const bool active_sink = tid < 21 * SUB;
+        const int o = tid / SUB;
+        const int sub = tid % SUB;
+        float acc = 0.0f;
+        if (active_sink) {
             if (o < 20) {
                 for (int s = sub; s < num_splits; s += SUB) {
                     acc += partials[((int64_t)s * M + t) * 24 + (o + 4)];
@@ -87,17 +88,18 @@ __global__ void splitcta_pre_norm_quant_ieee(
                     acc += squares[(int64_t)s * M + t];
                 }
             }
-            if constexpr (SUB == 8) {
-                acc += __shfl_xor_sync(0xffffffff, acc, 4);
-            }
-            acc += __shfl_xor_sync(0xffffffff, acc, 2);
-            acc += __shfl_xor_sync(0xffffffff, acc, 1);
-            if (sub == 0) {
-                if (o < 20) {
-                    s_m[o] = acc;
-                } else {
-                    s_sq = acc;
-                }
+        }
+        // Keep full-warp shuffle converged across all 32 lanes (Volta+ SIMT safe).
+        if constexpr (SUB == 8) {
+            acc += __shfl_xor_sync(0xffffffff, acc, 4);
+        }
+        acc += __shfl_xor_sync(0xffffffff, acc, 2);
+        acc += __shfl_xor_sync(0xffffffff, acc, 1);
+        if (active_sink && sub == 0) {
+            if (o < 20) {
+                s_m[o] = acc;
+            } else {
+                s_sq = acc;
             }
         }
         __syncthreads();
@@ -143,10 +145,11 @@ __global__ void splitcta_pre_norm_quant_ieee(
 
     __shared__ float s_pre[4];
     __shared__ float s_wsum[WARPS];
-    if (tid < 5 * 16) {
-        const int out_idx = tid >> 4;
-        const int sub = tid & 15;
-        float acc = 0.0f;
+    const bool active_pre = tid < 5 * 16;
+    const int out_idx = tid >> 4;
+    const int sub = tid & 15;
+    float acc = 0.0f;
+    if (active_pre) {
         if (out_idx < 4) {
             for (int s = sub; s < num_splits; s += 16) {
                 acc += partials[((int64_t)s * M + t) * 24 + out_idx];
@@ -156,16 +159,17 @@ __global__ void splitcta_pre_norm_quant_ieee(
                 acc += squares[(int64_t)s * M + t];
             }
         }
-        acc += __shfl_xor_sync(0xffffffff, acc, 8);
-        acc += __shfl_xor_sync(0xffffffff, acc, 4);
-        acc += __shfl_xor_sync(0xffffffff, acc, 2);
-        acc += __shfl_xor_sync(0xffffffff, acc, 1);
-        if (sub == 0) {
-            if (out_idx < 4) {
-                s_pre[out_idx] = acc;
-            } else {
-                s_wsum[0] = acc;
-            }
+    }
+    // Keep full-warp shuffle converged across all 32 lanes (Volta+ SIMT safe).
+    acc += __shfl_xor_sync(0xffffffff, acc, 8);
+    acc += __shfl_xor_sync(0xffffffff, acc, 4);
+    acc += __shfl_xor_sync(0xffffffff, acc, 2);
+    acc += __shfl_xor_sync(0xffffffff, acc, 1);
+    if (active_pre && sub == 0) {
+        if (out_idx < 4) {
+            s_pre[out_idx] = acc;
+        } else {
+            s_wsum[0] = acc;
         }
     }
     __syncthreads();

@@ -93,6 +93,20 @@ class NumaTest(unittest.TestCase):
                     numa._set_interleave({0, 1})
             self.assertEqual(error.exception.errno, errno.EPERM)
 
+    def test_automatic_policy_respects_external_membind(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            numa.sys, "platform", "linux"
+        ), mock.patch.object(
+            numa, "_get_current_mempolicy", return_value=2
+        ), mock.patch.object(
+            numa, "available_memory_nodes", return_value={0, 1}
+        ), mock.patch.object(
+            numa, "_set_interleave"
+        ) as apply:
+            numa.configure_numa_interleave()
+            apply.assert_not_called()
+            self.assertNotIn("NUMA_INTERLEAVE_NODES", os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

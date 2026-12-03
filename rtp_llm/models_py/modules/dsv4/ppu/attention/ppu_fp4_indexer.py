@@ -613,10 +613,10 @@ class PpuFP4Indexer(IndexerFP8):
         capacity = self._kv_block_table.shape[1] * self._kv_eb
         score_width = max(32, min(capacity, self._kv_cache_t or capacity))
         key = None
-        if step_cache is not None:
+        if step_cache is not None and torch.cuda.is_current_stream_capturing():
             key = (
                 "fp4_indexer_score",
-                torch.cuda.is_current_stream_capturing(),
+                True,
                 batch,
                 width,
                 score_width,

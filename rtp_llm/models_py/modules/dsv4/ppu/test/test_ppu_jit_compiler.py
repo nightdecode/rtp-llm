@@ -57,12 +57,27 @@ class PpuJitCompilerTest(unittest.TestCase):
 
     def test_hash_invalidates_when_local_header_changes(self):
         with tempfile.TemporaryDirectory() as td:
+            nested = Path(td) / "nested.cuh"
+            nested.write_text("// nested v1\n", encoding="utf-8")
             hdr = Path(td) / "k.cuh"
-            hdr.write_text("// v1\n", encoding="utf-8")
+            hdr.write_text('#include "nested.cuh"\n// v1\n', encoding="utf-8")
             h1 = jit._hash_build_inputs("nvcc", ("-O3",), "src", (f'"{hdr}"',))
-            hdr.write_text("// v2\n", encoding="utf-8")
+            nested.write_text("// nested v2\n", encoding="utf-8")
+            h_nested = jit._hash_build_inputs("nvcc", ("-O3",), "src", (f'"{hdr}"',))
+            self.assertNotEqual(h1, h_nested)
+            hdr.write_text('#include "nested.cuh"\n// v2\n', encoding="utf-8")
             h2 = jit._hash_build_inputs("nvcc", ("-O3",), "src", (f'"{hdr}"',))
-            self.assertNotEqual(h1, h2)
+            self.assertNotEqual(h_nested, h2)
+
+    def test_generate_source_checks_launch_error(self):
+        nvcc_src = jit._generate_source(
+            includes=(), arg_defs=(), template="", keys={}, compiler="nvcc"
+        )
+        self.assertIn("cudaGetLastError()", nvcc_src)
+        hgcc_src = jit._generate_source(
+            includes=(), arg_defs=(), template="", keys={}, compiler="hgcc"
+        )
+        self.assertIn("hggcGetLastError()", hgcc_src)
 
     def test_compiler_flags_and_cache_reuse(self):
         with tempfile.TemporaryDirectory() as td:

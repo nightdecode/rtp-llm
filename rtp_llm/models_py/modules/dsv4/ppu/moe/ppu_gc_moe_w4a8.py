@@ -129,10 +129,16 @@ class PpuGCMoEResources:
             or dist.get_rank(group) != cfg.ep_rank
         ):
             raise RuntimeError("GC MoE W4A8 must use the engine's EP WORLD group")
-        capacity = int(wrapper.ll_num_max_token_per_rank)
+        engine_capacity = int(wrapper.ll_num_max_token_per_rank)
+        capacity = engine_capacity
         cap_override = os.environ.get("DSV4_PPU_GC_MOE_MAX_TOKENS")
         if cap_override:
             capacity = int(cap_override)
+            if capacity < engine_capacity:
+                raise ValueError(
+                    f"DSV4_PPU_GC_MOE_MAX_TOKENS={capacity} must be >= engine "
+                    f"ll_num_max_token_per_rank={engine_capacity} to avoid partial-rank EP8 failure"
+                )
         key = (
             id(group),
             cfg.n_routed_experts,
@@ -218,8 +224,6 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
 
     def forward(self, x, weights, indices, *, active_token_mask=None):
         rows = x.shape[0]
-        if rows == 0:
-            return torch.empty_like(x, dtype=torch.bfloat16)
         if self._sym is None:
             wrapper = self._wrapper if self._wrapper is not None else self._bind_wrapper()
             self._sym = self._resources.bind(self.cfg, wrapper, self._gc_moe)
@@ -232,13 +236,32 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
                         self._sym.num_topk,
                         self._m_tiles,
                     )
+        # Never early-return on rows == 0: symmetric-memory EP8 collectives require
+        # every rank to enter ppu_fp8_fp4_gc_moe. Stage a single inactive dummy row
+        # with topk_ids = -1 and slice y[:0] on return.
+        if rows == 0:
+            x_in = torch.zeros((1, self.cfg.dim), dtype=x.dtype, device=x.device)
+            indices_in = torch.full(
+                (1, self._sym.num_topk), -1, dtype=indices.dtype, device=indices.device
+            )
+            weights_in = torch.zeros(
+                (1, self._sym.num_topk), dtype=weights.dtype, device=weights.device
+            )
+            mask_in = None
+            out_rows = 1
+        else:
+            x_in = x
+            indices_in = indices
+            weights_in = weights
+            mask_in = active_token_mask
+            out_rows = rows
         # All EP ranks must use a common token bound and compatible schedule
         # even when DP ranks execute different CUDA Graph batch buckets.
         self._sym._m_tiles = self._m_tiles
         pack_ppu_gc_moe_w4a8_inputs(
-            x, indices, weights, self._sym, active_token_mask=active_token_mask
+            x_in, indices_in, weights_in, self._sym, active_token_mask=mask_in
         )
-        y = torch.empty((rows, self.cfg.dim), dtype=torch.bfloat16, device=x.device)
+        y = torch.empty((out_rows, self.cfg.dim), dtype=torch.bfloat16, device=x.device)
         self._gc_moe.ppu_fp8_fp4_gc_moe(
             y,
             (self._w13, self._inv13),
@@ -247,4 +270,4 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
             activation_clamp=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
             num_tokens_bound=self._sym.num_max_tokens_per_rank,
         )
-        return y
+        return y[:rows]

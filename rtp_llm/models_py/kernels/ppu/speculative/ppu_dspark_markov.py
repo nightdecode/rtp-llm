@@ -26,6 +26,7 @@ def _dspark_markov_mm_add_argmax_stage1(
     part_val_ptr,
     part_idx_ptr,
     V_size,
+    W1_V_size,
     B_rt,
     stride_w1_v,
     stride_w2_v,
@@ -43,13 +44,15 @@ def _dspark_markov_mm_add_argmax_stage1(
     offs_m = tl.arange(0, M_PAD)
     mask_m = offs_m < B_rt
     tok = tl.load(prev_tokens_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+    tok_valid = mask_m & (tok >= 0) & (tok < W1_V_size)
+    safe_tok = tl.where(tok_valid, tok, 0)
 
     acc = tl.zeros((M_PAD, BLOCK_N), dtype=tl.float32)
     for k0 in tl.static_range(0, K_DIM, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
         a = tl.load(
-            w1_ptr + tok[:, None] * stride_w1_v + offs_k[None, :],
-            mask=mask_m[:, None],
+            w1_ptr + safe_tok[:, None] * stride_w1_v + offs_k[None, :],
+            mask=tok_valid[:, None],
             other=0.0,
         )
         b_nk = tl.load(
@@ -113,7 +116,8 @@ def _is_m890p_device(device: torch.device) -> bool:
 
 
 def _get_partial_buffers(device, batch, num_blocks):
-    key = (device, batch, num_blocks)
+    stream_id = torch.cuda.current_stream(device).cuda_stream
+    key = (device, stream_id, batch, num_blocks)
     entry = _PARTIAL_SCRATCH.get(key)
     if entry is not None:
         return entry
@@ -176,7 +180,11 @@ def dspark_markov_greedy_step(
         if out is not None
         else torch.empty((batch,), device=markov_w2.device, dtype=torch.int64)
     )
-    prev_i64 = prev_tokens if prev_tokens.dtype == torch.int64 else prev_tokens.to(torch.int64)
+    prev_i64 = (
+        prev_tokens
+        if prev_tokens.dtype == torch.int64 and prev_tokens.is_contiguous()
+        else prev_tokens.to(torch.int64).contiguous()
+    )
     _dspark_markov_mm_add_argmax_stage1[(num_blocks,)](
         prev_i64,
         markov_w1,
@@ -185,6 +193,7 @@ def dspark_markov_greedy_step(
         part_val,
         part_idx,
         vocab,
+        int(markov_w1.shape[0]),
         batch,
         markov_w1.stride(0),
         markov_w2.stride(0),
@@ -263,9 +272,7 @@ def dspark_markov_greedy_chain(
     proposal_logits = base_logits.narrow(1, 0, draft_vocab_size).view(
         batch, propose_step, draft_vocab_size
     )
-    prev = anchors.reshape(batch)
-    if prev.dtype != torch.int64:
-        prev = prev.to(torch.int64)
+    prev = anchors.to(torch.int64).reshape(batch).contiguous()
     step_tokens = torch.empty(
         (propose_step, batch), device=base_logits.device, dtype=torch.int64
     )
@@ -306,6 +313,7 @@ def _dspark_markov_mm_add_div_stats_stage1(
     part_max_ptr,
     part_sum_ptr,
     V_size,
+    W1_V_size,
     B_rt,
     stride_w1_v,
     stride_w2_v,
@@ -324,14 +332,16 @@ def _dspark_markov_mm_add_div_stats_stage1(
     offs_m = tl.arange(0, M_PAD)
     mask_m = offs_m < B_rt
     tok = tl.load(prev_tokens_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+    tok_valid = mask_m & (tok >= 0) & (tok < W1_V_size)
+    safe_tok = tl.where(tok_valid, tok, 0)
     inv_t = tl.load(inv_temp_ptr + offs_m, mask=mask_m, other=1.0)
 
     acc = tl.zeros((M_PAD, BLOCK_N), dtype=tl.float32)
     for k0 in tl.static_range(0, K_DIM, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
         a = tl.load(
-            w1_ptr + tok[:, None] * stride_w1_v + offs_k[None, :],
-            mask=mask_m[:, None],
+            w1_ptr + safe_tok[:, None] * stride_w1_v + offs_k[None, :],
+            mask=tok_valid[:, None],
             other=0.0,
         )
         b_nk = tl.load(
@@ -354,7 +364,8 @@ def _dspark_markov_mm_add_div_stats_stage1(
     )
     masked = tl.where(mask_n[None, :], scaled, -float("inf"))
     bmax = tl.max(masked, axis=1)
-    bsum = tl.sum(tl.where(mask_n[None, :], tl.exp(masked - bmax[:, None]), 0.0), axis=1)
+    safe_bmax = tl.where(bmax == -float("inf"), 0.0, bmax)
+    bsum = tl.sum(tl.where(mask_n[None, :], tl.exp(masked - safe_bmax[:, None]), 0.0), axis=1)
     tl.store(part_max_ptr + offs_m * stride_part_b + pid_n, bmax, mask=mask_m)
     tl.store(part_sum_ptr + offs_m * stride_part_b + pid_n, bsum, mask=mask_m)
 
@@ -375,8 +386,9 @@ def _dspark_markov_row_lse_stage2(
     m = tl.load(part_max_ptr + b * stride_part_b + offs, mask=mask, other=-float("inf"))
     s = tl.load(part_sum_ptr + b * stride_part_b + offs, mask=mask, other=0.0)
     rmax = tl.max(m, axis=0)
-    rsum = tl.sum(tl.where(mask, s * tl.exp(m - rmax), 0.0), axis=0)
-    tl.store(row_max_ptr + b, rmax)
+    safe_rmax = tl.where(rmax == -float("inf"), 0.0, rmax)
+    rsum = tl.sum(tl.where(mask & (m > -float("inf")), s * tl.exp(m - safe_rmax), 0.0), axis=0)
+    tl.store(row_max_ptr + b, safe_rmax)
     tl.store(row_inv_sum_ptr + b, 1.0 / tl.maximum(rsum, 1.0e-30))
 
 
@@ -443,7 +455,8 @@ _STOCH_CHUNK = 1024
 
 
 def _get_stoch_buffers(device, batch, num_blocks, num_chunks):
-    key = (device, batch, num_blocks, num_chunks)
+    stream_id = torch.cuda.current_stream(device).cuda_stream
+    key = (device, stream_id, batch, num_blocks, num_chunks)
     entry = _STOCH_SCRATCH.get(key)
     if entry is not None:
         return entry
@@ -526,9 +539,7 @@ def dspark_markov_stochastic_chain(
     u_all = torch.rand((propose_step, batch), device=device, dtype=torch.float32)
     step_tokens = torch.empty((propose_step, batch), device=device, dtype=torch.int64)
 
-    prev = anchors.reshape(batch)
-    if prev.dtype != torch.int64:
-        prev = prev.to(torch.int64)
+    prev = anchors.to(torch.int64).reshape(batch).contiguous()
 
     cols = [] if d2t_map is not None else None
     for step in range(propose_step):
@@ -544,6 +555,7 @@ def dspark_markov_stochastic_chain(
             part_max,
             part_sum,
             vocab,
+            int(markov_w1.shape[0]),
             batch,
             markov_w1.stride(0),
             markov_w2.stride(0),

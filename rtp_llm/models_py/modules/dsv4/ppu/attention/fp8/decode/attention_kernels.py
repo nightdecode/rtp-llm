@@ -52,10 +52,10 @@ def _token_lengths(
     """
     if lengths is None:
         return None
-    if sched_meta is not None:
+    if sched_meta is not None and torch.cuda.is_current_stream_capturing():
         cache = sched_meta.__dict__.setdefault("_token_lengths_cache", {})
         key = (
-            torch.cuda.is_current_stream_capturing(),
+            True,
             lengths.data_ptr(),
             tuple(lengths.shape),
             tuple(lengths.stride()),

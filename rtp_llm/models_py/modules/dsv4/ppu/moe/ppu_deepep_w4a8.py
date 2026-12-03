@@ -149,21 +149,29 @@ class PpuDeepEPW4A8Strategy(PpuDeepEPFP4Strategy):
             x.device, payload.shape[0], payload.shape[1], self.cfg.moe_inter_dim
         )
         caller = torch.cuda.current_stream()
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing:
+            payload.record_stream(stream)
+            scale.record_stream(stream)
+            counts.record_stream(stream)
+            combine_slot.record_stream(stream)
         stream.wait_stream(caller)
-        with torch.cuda.stream(stream):
-            w4a8_experts_masked(
-                (payload, scale),
-                self._w13,
-                self._w2,
-                counts,
-                inter=self.cfg.moe_inter_dim,
-                expected_m=expected_m,
-                swiglu_limit=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
-                out=combine_slot,
-                configs=cfg,
-                workspace=workspace,
-            )
-        caller.wait_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                w4a8_experts_masked(
+                    (payload, scale),
+                    self._w13,
+                    self._w2,
+                    counts,
+                    inter=self.cfg.moe_inter_dim,
+                    expected_m=expected_m,
+                    swiglu_limit=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
+                    out=combine_slot,
+                    configs=cfg,
+                    workspace=workspace,
+                )
+        finally:
+            caller.wait_stream(stream)
         combined, _, _ = buffer.low_latency_combine(
             x=combine_slot,
             topk_idx=indices,
