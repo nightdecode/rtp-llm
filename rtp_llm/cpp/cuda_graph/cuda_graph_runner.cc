@@ -574,6 +574,17 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // 2.2.3 draft model do auto-agressive forward
     // for now we only support 2.2.1 and 2.2.3 in deocode cuda graph, and 2.2.2 will be support in prefill cuda graph.
 
+    const size_t graph_idx =
+        is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const bool device_only_metadata = device_only_attention_metadata_;
+    // Generation and embedding prefill have framework CPU metadata consumers
+    // even if a Python backend itself does not read host metadata. Other graphs
+    // can skip host mirror refreshes once every captured backend opts out via
+    // prepare_cuda_graph_reads_host_metadata = False or uses_device_only_cuda_graph_metadata = True.
+    const bool needs_host_metadata =
+        (!device_only_metadata && graph_instances_[graph_idx].mem_hold_.attn_reads_host_metadata_)
+        || isGenerationPrefillCudaGraph() || isEmbeddingStylePrefillCudaGraph();
+
     if (isGenerationPrefillCudaGraph()) {
         // Generation-prefill owns its host metadata lifetime: wait for both
         // staging copies and the preceding replay before CPU mutation. This
@@ -586,7 +597,7 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
             RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(generation_prefill_wait_forward_event)");
             forward_event_.synchronize();
         }
-    } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
+    } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled() || needs_host_metadata) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
         forward_event_.synchronize();
     }
@@ -614,11 +625,8 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     } completion_guard{prepared_attention_inputs_,
                        isGenerationPrefillCudaGraph() ? &generation_prefill_prepare_event_ : nullptr};
 
-    const size_t graph_idx =
-        is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
     auto&      py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
     auto       attn_pyobj           = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
-    const bool device_only_metadata = device_only_attention_metadata_;
     const bool has_tagged_cache     = !inputs.attention_inputs_by_tag.empty();
     const int  selected_graph_batch_size =
         is_prefill_cuda_graph_mode_ ? static_cast<int>(py_model_inputs_.attention_inputs.input_lengths.numel()) :
@@ -688,13 +696,6 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                                dst.stride(0) * dst.element_size());
     };
 
-    // Generation and embedding prefill have framework CPU metadata consumers
-    // even if a Python backend itself does not read host metadata. Other graphs
-    // can skip host mirror refreshes once every captured backend opts out via
-    // prepare_cuda_graph_reads_host_metadata = False or uses_device_only_cuda_graph_metadata = True.
-    const bool needs_host_metadata =
-        (!device_only_metadata && graph_instances_[graph_idx].mem_hold_.attn_reads_host_metadata_)
-        || isGenerationPrefillCudaGraph() || isEmbeddingStylePrefillCudaGraph();
     AttentionHostMetadataUpdater host_metadata(needs_host_metadata);
 
     // Clear stale device ranges in one launch before copying the live portions.
@@ -829,6 +830,12 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     if (isGenerationPrefillCudaGraph() && position_id_len_factor_ > 0) {
         const int64_t active_position_ids = static_cast<int64_t>(state.current_seq_len) * position_id_len_factor_;
         py_model_inputs_.combo_position_ids.slice(0, active_position_ids, py_model_inputs_.combo_position_ids.numel())
+            .zero_();
+    }
+    if (py_model_inputs_.attention_inputs.padding_offset.defined()
+        && py_model_inputs_.attention_inputs.padding_offset.numel() > state.seq_len_sum) {
+        py_model_inputs_.attention_inputs.padding_offset
+            .slice(0, state.seq_len_sum, py_model_inputs_.attention_inputs.padding_offset.numel())
             .zero_();
     }
 #endif

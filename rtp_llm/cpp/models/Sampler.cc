@@ -154,8 +154,15 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                                      inputs.cum_log_probs;
 
     size_t from_batch_idx_in = 0, to_batch_idx_in = 0;
-    size_t from_batch_idx_out    = 0;
-    bool   all_groups_point_mass = inputs.all_probs_point_mass && inputs.all_probs.defined()
+    size_t from_batch_idx_out = 0;
+    bool   all_single_beam    = true;
+    for (size_t i = 0; i < inputs.batch_size; ++i) {
+        if (num_beams_in[i] != 1 || num_beams_out[i] != 1) {
+            all_single_beam = false;
+            break;
+        }
+    }
+    bool all_groups_point_mass = all_single_beam && inputs.all_probs_point_mass && inputs.all_probs.defined()
                                  && !inputs.return_original_all_probs && !inputs.cum_log_probs.defined()
                                  && !inputs.all_probs_indices.defined();
     auto& greedy_sampling_buffers = nextGreedySamplingBuffers(inputs.batch_size);

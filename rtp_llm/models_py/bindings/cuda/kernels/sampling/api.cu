@@ -713,6 +713,35 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                               && (reinterpret_cast<uintptr_t>(row_out) % 16 == 0) && ((d & 3u) == 0);
     const uint32_t d4 = d >> 2;
 
+    if (p <= 0.0f) {
+        // Degenerate top_p <= 0 collapses to argmax one-hot (smallest index on tie).
+        float    t_max = -INFINITY;
+        uint32_t t_idx = d;
+        for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+            const float v = row_in[i];
+            if (v > t_max || (v == t_max && i < t_idx)) {
+                t_max = v;
+                t_idx = i;
+            }
+        }
+        const float row_max = BlockReduce(reduce_smem.f).Reduce(t_max, FastTopPMaxOp{});
+        if (tx == 0) {
+            s_bcast[0] = row_max;
+            s_cnt      = d;
+        }
+        __syncthreads();
+        const float best_val = s_bcast[0];
+        if (t_max == best_val && t_idx < d) {
+            atomicMin(&s_cnt, t_idx);
+        }
+        __syncthreads();
+        const uint32_t best_idx = (s_cnt < d) ? s_cnt : 0u;
+        for (uint32_t i = tx; i < d; i += BLOCK_THREADS) {
+            row_out[i] = (i == best_idx) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+
     if (p == 1.0f) {
         if (row_out != row_in) {
             if (aligned_vec4) {
@@ -873,14 +902,15 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
     __syncthreads();
     max_val              = s_bcast[0];
     sum_gt               = s_bcast[1];
-    const uint32_t cnt   = s_cnt;
-    const bool use_smem  = (cnt > 0 && cnt <= kMaxSmemCand && sum_gt >= p);
+    const uint32_t cnt          = s_cnt;
+    const bool     above_cutoff = (sum_gt >= p);
+    const bool     use_smem     = (cnt > 0 && cnt <= kMaxSmemCand && above_cutoff);
 
-    float low     = use_smem ? kCutoff : 0.0f;
+    float low     = above_cutoff ? kCutoff : 0.0f;
     float high    = max_val;
-    float sum_low = use_smem ? sum_gt : 1.0f;
+    float sum_low = above_cutoff ? sum_gt : 1.0f;
 
-    if (!use_smem) {
+    if (!use_smem && !above_cutoff) {
         // Reduce octave sums (each t_oct[o] holds mass in (kOct[o], kCutoff]) -> total > kOct[o] is sum_gt + oct[o]
         float oct_sum[8];
 #pragma unroll
@@ -1029,7 +1059,7 @@ __global__ void FastTopPRenormProbKernel(const float* __restrict__ probs,
                 high = fminf(piv[0], max_le_high);
             }
             ++iter;
-        } while (min_gt_low != max_le_high && (high - low) > high * 1e-6f && iter < 16);
+        } while (min_gt_low != max_le_high && (high - low) > high * 1e-7f && iter < 24);
     }
 
     const float normalizer = 1.0f / fmaxf(sum_low, 1e-8f);

@@ -183,6 +183,9 @@ public:
     void           prepareAttentionInputs(const PyModelInputs& inputs,
                                           CudaGraphState&      state,
                                           bool                 skip_forward_event_sync = false) override;
+    void           discardPreparedAttentionInputs() override {
+        prepared_attention_inputs_.store(false, std::memory_order_release);
+    }
     void           updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) override;
     bool           canRun(const PyModelInputs& inputs,
                           CudaGraphState&      state,

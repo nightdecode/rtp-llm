@@ -279,7 +279,7 @@ torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const Genera
         auto sorted               = probabilities.sort(-1, /*descending=*/true);
         auto sorted_probabilities = std::get<0>(sorted);
         // Keep the token crossing the nucleus threshold, as in the reference.
-        auto keep            = sorted_probabilities.cumsum(-1) - sorted_probabilities < config.top_p;
+        auto keep            = sorted_probabilities.cumsum(-1) - sorted_probabilities < top_p;
         sorted_probabilities = sorted_probabilities * keep;
         probabilities        = torch::zeros_like(probabilities).scatter_(-1, std::get<1>(sorted), sorted_probabilities);
         probabilities        = probabilities / probabilities.sum(-1, true);
@@ -312,34 +312,37 @@ SamplerOutput SpeculativeSampler::sampleDFlashDraft(const torch::Tensor&        
     for (const auto& stream : streams) {
         TORCH_CHECK(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                     "DFlash does not support tiled or beam sampling");
-        const auto config = stream->generateConfig();
+        const auto shared_config = stream->generateConfig();
+        // Copy locally before sanitizing so shared GenerateConfig is never mutated in place.
+        GenerateConfig sanitized_config = *shared_config;
         // Greedy requests short-circuit inside dflashDraftProbabilities and
         // never read the sampling parameters, so only stochastic requests need
         // the admission-tolerant sanitize; mirror MtpExecutor::decodeStep's
         // DSpARK handling and log the substitution so a misconfigured client
         // stays visible to operators instead of failing silently.
-        if (config->stochastic() && config->temperature != 0.0f) {
-            if (!std::isfinite(config->temperature) || config->temperature < 0.0f) {
+        if (sanitized_config.stochastic() && sanitized_config.temperature != 0.0f) {
+            if (!std::isfinite(sanitized_config.temperature) || sanitized_config.temperature < 0.0f) {
                 RTP_LLM_LOG_WARNING("DFlash received invalid sampling temperature=%g for stream=%ld; using 1.0",
-                                    config->temperature,
+                                    sanitized_config.temperature,
                                     stream->streamId());
-                config->temperature = 1.0f;
+                sanitized_config.temperature = 1.0f;
             }
-            if (config->top_k < 0) {
+            if (sanitized_config.top_k < 0) {
                 RTP_LLM_LOG_WARNING("DFlash received invalid top_k=%d for stream=%ld; using 0",
-                                    config->top_k,
+                                    sanitized_config.top_k,
                                     stream->streamId());
-                config->top_k = 0;
+                sanitized_config.top_k = 0;
             }
-            if (!std::isfinite(config->top_p) || config->top_p <= 0.0f || config->top_p > 1.0f) {
+            if (!std::isfinite(sanitized_config.top_p) || sanitized_config.top_p <= 0.0f
+                || sanitized_config.top_p > 1.0f) {
                 RTP_LLM_LOG_WARNING("DFlash received invalid top_p=%g for stream=%ld; using 1.0",
-                                    config->top_p,
+                                    sanitized_config.top_p,
                                     stream->streamId());
-                config->top_p = 1.0f;
+                sanitized_config.top_p = 1.0f;
             }
         }
-        auto       probabilities = dflashDraftProbabilities(logits[row++], *config);
-        const bool greedy       = !config->stochastic() || config->temperature == 0.0f;
+        auto       probabilities = dflashDraftProbabilities(logits[row++], sanitized_config);
+        const bool greedy        = !sanitized_config.stochastic() || sanitized_config.temperature == 0.0f;
         all_greedy                = all_greedy && greedy;
         torch::Tensor tokens;
         if (greedy) {

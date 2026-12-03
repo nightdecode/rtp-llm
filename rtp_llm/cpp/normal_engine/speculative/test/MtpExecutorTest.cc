@@ -4429,7 +4429,8 @@ TEST_F(MtpExecutorTest, testDSparkDraftMasksInvalidTemperatureAndUsesProbability
 
     auto output = components.executor->sampleDSparkDraft(stream_groups, base_logits, anchors);
 
-    EXPECT_FLOAT_EQ(config->temperature, 1.0f);
+    // P3-1: sampleDSparkDraft must sanitize invalid temperature locally without mutating shared GenerateConfig.
+    EXPECT_TRUE(std::isnan(config->temperature));
     ASSERT_FALSE(output.token_ids_are_point_mass);
     ASSERT_EQ((std::vector<int64_t>{1, gamma, vocab_size}), output.all_probs.sizes().vec());
     EXPECT_TRUE(output.token_ids.ge(0).all().item<bool>());
@@ -4439,7 +4440,7 @@ TEST_F(MtpExecutorTest, testDSparkDraftMasksInvalidTemperatureAndUsesProbability
 
     config->temperature  = -1.0f;
     auto negative_output = components.executor->sampleDSparkDraft(stream_groups, base_logits, anchors);
-    EXPECT_FLOAT_EQ(config->temperature, 1.0f);
+    EXPECT_FLOAT_EQ(config->temperature, -1.0f);
     EXPECT_TRUE(torch::allclose(negative_output.all_probs, expected_q));
 }
 

@@ -904,6 +904,16 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs) {
     prepareAttentionInputs(inputs, false);
 }
 
+void PyWrappedModel::discardPreparedAttentionInputs() {
+    prepared_attention_inputs_.store(false, std::memory_order_release);
+    if (graph_runner_ != nullptr) {
+        graph_runner_->discardPreparedAttentionInputs();
+    }
+    if (generation_prefill_graph_runner_ != nullptr) {
+        generation_prefill_graph_runner_->discardPreparedAttentionInputs();
+    }
+}
+
 void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool skip_forward_event_sync) {
     RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs");
     PreparedAttentionInputsGuard prepared_guard(prepared_attention_inputs_);

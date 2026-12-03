@@ -226,7 +226,7 @@ __device__ __forceinline__ void histAtomicAddWarp(HisT_* histDst, IdxT* countDst
         int const head = __shfl_sync(kFullWarp, bucket, 0);
         if (__all_sync(kFullWarp, bucket == head)) {
             // Every lane shares the bucket: one butterfly reduction, one atomic.
-            IdxT count = __reduce_add_sync(kFullWarp, static_cast<IdxT>(1));
+            constexpr IdxT count = static_cast<IdxT>(32);
             if constexpr (IsDeterministic) {
                 uint64_t total = static_cast<uint64_t>(calcMantissa(value));
 #pragma unroll

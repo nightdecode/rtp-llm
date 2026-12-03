@@ -199,6 +199,62 @@ struct CompactTopKSmem {
     uint32_t use_fast;
 };
 
+// Canonicalize the selected top-K output pairs into ascending token-ID order
+// in shared memory (reusing smem.u.fast with zero extra SMEM) so downstream
+// CDF sampling is 100% deterministic for fixed random seeds regardless of warp
+// scheduling order.
+__device__ void sortOutputsByIdxInSmem(CompactTopKSmem& smem,
+                                       uint32_t         k,
+                                       float* __restrict__ row_out_val,
+                                       int32_t* __restrict__ row_out_idx) {
+    uint32_t n = 1u;
+    while (n < k) {
+        n <<= 1;
+    }
+    if (n > kMaxCand) {
+        return;
+    }
+    const uint32_t tx = threadIdx.x;
+    for (uint32_t i = tx; i < n; i += kBlockSize) {
+        if (i < k) {
+            smem.u.fast.cand_idx[i] = row_out_idx[i];
+            smem.u.fast.cand_val[i] = row_out_val[i];
+        } else {
+            smem.u.fast.cand_idx[i] = INT32_MAX;
+            smem.u.fast.cand_val[i] = -INFINITY;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t half_n = n >> 1;
+    for (uint32_t size = 2u; size <= n; size <<= 1) {
+        for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+            for (uint32_t pair = tx; pair < half_n; pair += kBlockSize) {
+                const uint32_t lo_mask = stride - 1u;
+                const uint32_t i       = ((pair & ~lo_mask) << 1) | (pair & lo_mask);
+                const uint32_t j       = i + stride;
+                const bool     asc     = ((i & size) == 0u);
+                const int32_t  idx_i   = smem.u.fast.cand_idx[i];
+                const int32_t  idx_j   = smem.u.fast.cand_idx[j];
+                if ((asc && idx_i > idx_j) || (!asc && idx_i < idx_j)) {
+                    const float val_i       = smem.u.fast.cand_val[i];
+                    const float val_j       = smem.u.fast.cand_val[j];
+                    smem.u.fast.cand_idx[i] = idx_j;
+                    smem.u.fast.cand_idx[j] = idx_i;
+                    smem.u.fast.cand_val[i] = val_j;
+                    smem.u.fast.cand_val[j] = val_i;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t i = tx; i < k; i += kBlockSize) {
+        row_out_idx[i] = smem.u.fast.cand_idx[i];
+        row_out_val[i] = smem.u.fast.cand_val[i];
+    }
+}
+
 // Exact 4-pass 8-bit (256-bin) radix selection over `cnt` candidates in smem.u.fast.
 __device__ void selectTopKFromSmem256(CompactTopKSmem& smem,
                                       uint32_t         cnt,
@@ -726,6 +782,8 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
             uint32_t cnt = smem.gt_cursor;
             if (cnt >= k_u32 && cnt <= kMaxCand) {
                 selectTopKFromSmem256(smem, cnt, k_u32, row_out_val, row_out_idx);
+                __syncthreads();
+                sortOutputsByIdxInSmem(smem, k_u32, row_out_val, row_out_idx);
                 return;
             }
 
@@ -779,6 +837,8 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
                 cnt = smem.gt_cursor;
                 if (cnt >= k_u32 && cnt <= kMaxCand) {
                     selectTopKFromSmem256(smem, cnt, k_u32, row_out_val, row_out_idx);
+                    __syncthreads();
+                    sortOutputsByIdxInSmem(smem, k_u32, row_out_val, row_out_idx);
                     return;
                 }
                 __syncthreads();
@@ -871,14 +931,15 @@ __global__ void compactFp32TopKKernel(const float* __restrict__ logits,
     }
     __syncthreads();
 
-    if (exact_eq) {
-        return;
+    if (!exact_eq) {
+        if (smem_ties) {
+            refineTiesInSmem(smem, num_equal, k_rem, num_above, row_out_val, row_out_idx);
+        } else {
+            refineTiesStreaming(smem, row_in, v_u32, thr_bin, num_equal, k_rem, num_above, row_out_val, row_out_idx);
+        }
+        __syncthreads();
     }
-    if (smem_ties) {
-        refineTiesInSmem(smem, num_equal, k_rem, num_above, row_out_val, row_out_idx);
-    } else {
-        refineTiesStreaming(smem, row_in, v_u32, thr_bin, num_equal, k_rem, num_above, row_out_val, row_out_idx);
-    }
+    sortOutputsByIdxInSmem(smem, k_u32, row_out_val, row_out_idx);
 }
 
 }  // namespace
@@ -928,6 +989,13 @@ torch::Tensor compact_fp32_topk_into_i32(const torch::Tensor& logits,
                                             static_cast<int32_t>(k),
                                             stream);
     TORCH_CHECK(err == cudaSuccess, "invokeCompactFp32TopK failed: ", cudaGetErrorString(err));
+    // For k > 2048 (e.g., k = 4096) where the in-SMEM bitonic sort exceeds kMaxCand,
+    // canonicalize candidate order on GPU so fixed random_seed sampling remains deterministic.
+    if (k > 2048 && rows > 0) {
+        auto [sorted_idx, order] = out_indices.sort(-1);
+        out_indices.copy_(sorted_idx);
+        values = values.gather(-1, order);
+    }
     return values;
 }
 

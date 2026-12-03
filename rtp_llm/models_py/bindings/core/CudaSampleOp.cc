@@ -646,7 +646,9 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
 
     auto top_k_ptr = params.top_k.data_ptr<int32_t>();
     auto top_p_ptr = params.top_p.data_ptr<float>();
-    std::transform(top_p_ptr, top_p_ptr + batch_size, top_p_ptr, [](auto t) { return std::abs(t) < 1e-7f ? 1.0f : t; });
+    std::transform(top_p_ptr, top_p_ptr + batch_size, top_p_ptr, [](auto t) {
+        return (std::abs(t) < 1e-7f || std::abs(t - 1.0f) < 1e-7f) ? 1.0f : t;
+    });
     const bool all_top_k_one      = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
     const bool all_top_k_no_limit = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t <= 0; });
     const bool all_top_p_one =

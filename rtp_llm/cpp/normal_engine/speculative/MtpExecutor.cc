@@ -1616,6 +1616,43 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     size_t                        batch_size = 0;
     std::shared_ptr<torch::Event> dspark_draft_tokens_ready_event;
 
+    // Drain any in-flight async prepare workers and discard unconsumed prepared
+    // attention state if decodeStep returns early or unwinds via exception.
+    struct AsyncPrepareCleanupGuard {
+        MtpExecutor* exec           = nullptr;
+        bool         target_pending = false;
+        bool         draft_pending  = false;
+
+        ~AsyncPrepareCleanupGuard() noexcept {
+            if (exec == nullptr) {
+                return;
+            }
+            if (target_pending) {
+                try {
+                    exec->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+                } catch (...) {
+                    RTP_LLM_LOG_WARNING("failed to drain target_verify_prepare_runner_ during decodeStep unwind");
+                }
+                if (exec->model_ != nullptr) {
+                    exec->model_->discardPreparedAttentionInputs();
+                }
+            }
+            if (draft_pending) {
+                try {
+                    exec->draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+                } catch (...) {
+                    RTP_LLM_LOG_WARNING("failed to drain draft_prefill_prepare_runner_ during decodeStep unwind");
+                }
+                exec->draft_prefill_prepare_forked_ = false;
+                auto* draft_prefill_model =
+                    exec->sp_prefill_draft_model_ ? exec->sp_prefill_draft_model_.get() : exec->draft_model_.get();
+                if (draft_prefill_model != nullptr) {
+                    draft_prefill_model->discardPreparedAttentionInputs();
+                }
+            }
+        }
+    } async_prepare_guard{this};
+
     if (is_block_draft_) {
         // Proposal and target verification are two model phases with different
         // token widths and cache roles. Keep the target gather output intact;
@@ -1645,6 +1682,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         // preparation with the proposal graph. The prepare path expands the
         // synchronized proposal position bases to target-verify width locally.
         releaseAllModelBuffers();
+        async_prepare_guard.target_pending = true;
         launchTargetVerifyPrepareAsync(proposal_input, batch_size);
         runDSparkProposal(proposal_input, stream_groups, dspark_round_state, draft_sampler_output, model_forward_us);
         if (isTpRank0() && !proposal_input.is_fake_stream && draft_sampler_output.token_ids.defined()
@@ -1689,6 +1727,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         batch_size = model_input.input_lengths.size(0);
 
         releaseAllModelBuffers();
+        async_prepare_guard.target_pending = true;
         launchTargetVerifyPrepareAsync(model_input, batch_size);
         if (propose_step_ > 1) {
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode start");
@@ -1747,6 +1786,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // DSpARK commit reuses the verify token/length geometry verbatim. Only its
     // rank-local feature tensor is bound after target forward, so attention
     // preparation can overlap target verification just like ordinary MTP.
+    async_prepare_guard.draft_pending = true;
     launchDraftPrefillPrepareAsync(model_input);
 
     SpeculativeTargetCommitGuard target_commit_guard(model_.get());
@@ -1757,6 +1797,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             std::string target_forward_error;
             try {
                 model_output = runTargetVerifyForward(model_input, stream_groups);
+                async_prepare_guard.target_pending = false;
             } catch (const std::exception& e) {
                 target_forward_error = std::string("target verify forward threw: ") + e.what();
             } catch (...) {
@@ -1780,6 +1821,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         } else {
             // Preserve legacy native-exception behavior for ordinary targets.
             model_output = runTargetVerifyForward(model_input, stream_groups);
+            async_prepare_guard.target_pending = false;
         }
 
         if (!model_input.is_fake_stream && isTpRank0() && stream_groups.needReturnLogProbs()) {
@@ -2053,6 +2095,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // The prepare reads only lengths/tables/metadata, all final at this point;
     // the tensors the broadcast overwrites in place on non-root ranks are
     // consumed inside the forward, after the join.
+    async_prepare_guard.draft_pending = true;
     launchDraftPrefillPrepareAsync(model_input, /*post_rejection=*/true);
     broadcastPostRejectionInputs(model_input);
 
@@ -2071,6 +2114,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         }
         try {
             draft_prefill_model_output = runDraftPrefillForward(model_input);
+            async_prepare_guard.draft_pending = false;
         } catch (...) {
             finishEarlyMtpTargetLogprobsFinalize(early_target_logprobs_finalize_state, target_logprobs);
             throw;
@@ -2778,11 +2822,12 @@ SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
         RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                 "DSpARK does not support tiled or beam sampling");
         const auto config = stream->generateConfig();
-        if (!std::isfinite(config->temperature) || config->temperature < 0.0f) {
+        float      temperature = config->temperature;
+        if (!std::isfinite(temperature) || temperature < 0.0f) {
             RTP_LLM_LOG_WARNING("DSpARK received invalid sampling temperature=%g for stream=%ld; using 1.0",
-                                config->temperature,
+                                temperature,
                                 stream->streamId());
-            config->temperature = 1.0f;
+            temperature = 1.0f;
         }
         // Greedy requests (do_sample=false or top_k=1) take the target's argmax
         // and the rejection rule accepts a draft token only on exact match, so
@@ -2790,7 +2835,7 @@ SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
         // q there tanks the acceptance rate. Only stochastic requests use the
         // request temperature.
         temperatures[row++] =
-            config->stochastic() ? std::max(config->temperature, kMinDraftTemperature) : kMinDraftTemperature;
+            config->stochastic() ? std::max(temperature, kMinDraftTemperature) : kMinDraftTemperature;
         all_greedy = all_greedy && !config->stochastic();
     }
     if (all_greedy) {
@@ -2855,6 +2900,14 @@ GptModelOutputs MtpExecutor::runDraftPrefillForward(GptModelInputs& model_input)
     // Ordinary MTP chains this output into the next autoregressive draft step.
     if (!is_block_draft_) {
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_prefill_model_output, *draft_prefill_model);
+        if (propose_step_ > 1 && useStreamAsync() && useDropBroadSync()
+            && draft_prefill_model_output.all_hidden_states.defined()
+            && draft_prefill_model->hasMtpTargetHiddenBuffer()) {
+            // Detach from the shared single-slot MTP hidden buffer on the main
+            // stream before async bookkeeping reads it on a side stream, so the
+            // next step cannot overwrite it in-flight (WAR race).
+            draft_prefill_model_output.all_hidden_states = draft_prefill_model_output.all_hidden_states.clone();
+        }
     }
     if (mtp_indexer_share_enabled_) {
         draft_prefill_model_output.mtp_indexer_topk =
@@ -3948,6 +4001,10 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             }
             if (draft_event) {
                 draft_event->block(cuda_graph::graphGetCurrentStream());
+            }
+            if (draft_prefill_copy.model_output.all_hidden_states.defined()
+                && draft_prefill_copy.model_output.all_hidden_states.is_cuda()) {
+                draft_prefill_copy.model_output.all_hidden_states.record_stream(cuda_graph::graphGetCurrentStream());
             }
 
             status = processor->dispatchDecode(

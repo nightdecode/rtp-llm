@@ -81,14 +81,6 @@ void invokeDSparkRoundHeadGather(const torch::Tensor& accept_tokens_ptrs,
                                  int64_t              batch_size,
                                  cudaStream_t         stream);
 
-// Batched single-kernel gather for DSpARK per-stream position bases [B, factor].
-void invokeDSparkPositionBasesGather(const torch::Tensor& pos_ptrs,
-                                     const torch::Tensor& fallback_pos,
-                                     torch::Tensor&       out_pos,
-                                     int64_t              batch_size,
-                                     int64_t              position_factor,
-                                     cudaStream_t         stream);
-
 // Computes the two FP32 terms needed by stable log-softmax without materializing
 // an FP32 [rows, vocab] tensor: row_max and log(sum(exp(logit - row_max))).
 // Keeping the terms separate avoids losing a small normalization correction in

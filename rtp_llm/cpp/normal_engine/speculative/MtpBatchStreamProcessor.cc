@@ -819,8 +819,14 @@ dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& mo
     std::vector<torch::Tensor> anchors;
     anchors.reserve(batch_size);
     for (const auto& stream : stream_groups.allStreams()) {
-        const auto state = stream->getMtpAsyncDeviceState();
-        anchors.push_back(toCudaInt32(dsparkNewestToken(stream, state), host_holder).reshape({1}));
+        const auto state  = stream->getMtpAsyncDeviceState();
+        auto       anchor = toCudaInt32(dsparkNewestToken(stream, state), host_holder).reshape({1});
+#if USING_CUDA
+        if (anchor.is_cuda()) {
+            anchor.record_stream(cuda_graph::graphGetCurrentStream());
+        }
+#endif
+        anchors.push_back(std::move(anchor));
     }
     auto anchors_cat    = torch::cat(anchors, 0);
     auto committed_ends = MtpBatchStreamProcessor::resolveDecodePrefixLengths(stream_groups, model_input, host_holder);
@@ -1488,10 +1494,17 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         const bool    has_explicit_k = std::any_of(top_k_ptr, top_k_ptr + total_batch_size, [](auto k) { return k > 0; });
         const bool    mixed_sampling = is_dspark_ && speculative::dsparkHasMixedSamplingParams(all_streams);
         const int64_t force_topk     = is_dspark_ ? speculative::dsparkForceTopK() : 0;
+        const bool    compact_width_supported =
+            (force_topk == 512 || force_topk == 1024 || force_topk == 4096);
+        const bool    all_explicit_k_within_compact = std::all_of(
+            top_k_ptr, top_k_ptr + total_batch_size, [force_topk](auto k) { return k <= 0 || k <= force_topk; });
         const bool    can_use_compact =
             is_dspark_ && return_all_probs == ReturnAllProbsMode::DEFAULT && !has_draft_to_target_mapping
-            && !sampler_inputs.cum_log_probs.defined() && !all_top_k_one && force_topk > 0
-            && force_topk < static_cast<int64_t>(vocab_size_) && (!has_explicit_k || mixed_sampling);
+            && !sampler_inputs.cum_log_probs.defined() && !all_top_k_one
+            && model_output.logits.is_cuda() && model_output.logits.is_contiguous()
+            && model_output.logits.scalar_type() == torch::kFloat32
+            && compact_width_supported && force_topk < static_cast<int64_t>(vocab_size_)
+            && (!has_explicit_k || (mixed_sampling && all_explicit_k_within_compact));
 #if USING_CUDA
         if (can_use_compact) {
             sampler_inputs.force_topk = force_topk;
@@ -1541,7 +1554,12 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         {
             cuda_graph::GraphStreamGuard guard(stream);
             auto                         history = history_host.to(options, /*non_blocking=*/true);
-            auto lengths = base_lengths.to(history.device(), torch::kLong, /*non_blocking=*/true);
+            // Stage non-contiguous int32 lengths into a tiny pinned buffer first so the H2D DMA stays
+            // non-blocking, then widen int32 -> int64 on device instead of triggering a sync CPU cast.
+            auto base_lengths_pinned =
+                torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+            base_lengths_pinned.copy_(base_lengths);
+            auto lengths = base_lengths_pinned.to(history.device(), /*non_blocking=*/true).to(torch::kLong);
             // Only expansion reads draft tokens. The prefix DMA can start independently of proposal.
             if (draft_tokens_ready) {
                 draft_tokens_ready->block(stream);
