@@ -1,7 +1,7 @@
 # PPU SDK 2.2.0 / CUDA 13.0 / alios7u2 / Python 3.12 / torch 2.11.0.
 # PPU JIT runtime wheels (Python 3.12, Linux x86_64).
-gc-moe @ https://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.7.0+60a74a5.ppu-py3-none-any.whl#sha256=f32b70ed37c3df4a9cfbd65ae168232a73a32c6a7dc6c203970f8aced621439c \
-    --hash=sha256:f32b70ed37c3df4a9cfbd65ae168232a73a32c6a7dc6c203970f8aced621439c
+gc-moe @ https://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.7.0+272a6b2.ppu-py3-none-any.whl#sha256=eb24d913df382a64cc9f37c75010f4c734771463b8f65245625888647597ce8e \
+    --hash=sha256:eb24d913df382a64cc9f37c75010f4c734771463b8f65245625888647597ce8e
     # via -r requirements_torch_ppu.txt
 tilelang==0.1.13 \
     --hash=sha256:a6f0a90330d7abaae9aac56c27935fcfb4a5b27bbbbe9aaa918cf2245aecdd0e

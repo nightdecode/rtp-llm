@@ -147,7 +147,7 @@ def whl_deps():
             "flash-mla@https://artlab.alibaba-inc.com/1/pypi/simple/flash-mla/flash_mla-2.1.0+v1.0.0.gbc9adc008c67.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=31eb2fabafb716ba6779251a77702715a59e14a177ebcc753deb5fb68517c673",
             "flashinfer-python@https://pkg.flytiger-eco.com/artifactory/pypi_generic/flashinfer_python/0.6.8.post1+v0.2.0.ppu2.2.0/flashinfer_python-0.6.8.post1+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=57c9072c2a41af8d19735c03ae1eb0d0d92bd6f2d5e0154fac44997c00b02031",
             "deep-gemm@https://artlab.alibaba-inc.com/1/pypi/simple/deep-gemm/deep_gemm-1.1.0+v1.1.0.g890b4f3047a7.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=2380a73a45d309e64d6628a73e1881b591e1c801803e3074d03ca7d2f0acd783",
-            "gc-moe@https://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.7.0+60a74a5.ppu-py3-none-any.whl#sha256=f32b70ed37c3df4a9cfbd65ae168232a73a32c6a7dc6c203970f8aced621439c",
+            "gc-moe@https://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.7.0+272a6b2.ppu-py3-none-any.whl#sha256=eb24d913df382a64cc9f37c75010f4c734771463b8f65245625888647597ce8e",
             "deep-ep@https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_ep/2.2.1+v0.1.0.ppu2.2.0/deep_ep-2.2.1+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda",
             "fast-hadamard-transform@https://pkg.flytiger-eco.com/artifactory/pypi_generic/fast_hadamard_transform/1.1.0.post2+v0.1.0.ppu2.2.0/fast_hadamard_transform-1.1.0.post2+cu130torch2.11.0alios7u2ce-cp312-cp312-linux_x86_64.whl#sha256=a310e83135c8cc717a6568ead29fd004839aa192d8ddc0f0cf99d077b6dc2294",
         ],
