@@ -334,6 +334,80 @@ class PpuEPMoE(nn.Module):
             or not active_token_mask.is_contiguous()
         ):
             raise ValueError("MoE active_token_mask must be one device bool per token")
+        rows = flat.size(0)
+        can_fuse_combine_hc = (
+            getattr(self, "strategy_name", None) == "ppu_gc_moe_w4a8"
+            and getattr(self._strategy, "supports_fused_hc_combine", False)
+            and callable(getattr(self._shared_executor, "detach_for_combine", None))
+            and not getattr(self._shared_executor, "staged", False)
+            and rows > 0
+            and residual.is_contiguous()
+            and residual.data_ptr() % 16 == 0
+            and post.is_contiguous()
+            and comb.is_contiguous()
+        )
+        if can_fuse_combine_hc:
+            with self._record_function_scope():
+                route_out = None
+                if (
+                    prepacked_sym is not None
+                    and prepacked_x
+                    and 0 < rows <= prepacked_sym.num_max_tokens_per_rank
+                ):
+                    route_out = (
+                        prepacked_sym.topk_idx[:rows],
+                        prepacked_sym.topk_weights[:rows],
+                    )
+                weights, indices, remaining_mask = self._route_and_start_shared(
+                    flat,
+                    ids,
+                    active_token_mask,
+                    input_quantized,
+                    route_out=route_out,
+                )
+                shared_out, shared_done_evt = self._shared_executor.detach_for_combine()
+                try:
+                    schedule = {}
+                    if route_out is not None:
+                        prepacked_routes = (
+                            remaining_mask is None
+                            and indices.data_ptr() == prepacked_sym.topk_idx.data_ptr()
+                            and weights.data_ptr() == prepacked_sym.topk_weights.data_ptr()
+                        )
+                        schedule["prepacked_x"] = prepacked_x
+                        schedule["prepacked_routes"] = prepacked_routes
+                    if remaining_mask is not None:
+                        schedule["active_token_mask"] = remaining_mask
+                    shared_flat = shared_out.reshape(rows, self.dim)
+                    if (
+                        shared_flat.dtype == torch.bfloat16
+                        and shared_flat.is_contiguous()
+                        and shared_flat.data_ptr() % 16 == 0
+                    ):
+                        self._strategy(
+                            flat,
+                            weights,
+                            indices,
+                            hc_shared_add=shared_flat,
+                            hc_residual=residual.view(rows, 4, self.dim),
+                            hc_post=post.view(rows, 4),
+                            hc_comb=comb.view(rows, 4, 4),
+                            hc_shared_done_event=shared_done_evt,
+                            **schedule,
+                        )
+                        return residual
+                    routed = self._strategy(flat, weights, indices, **schedule)
+                    if shared_done_evt is not None:
+                        torch.cuda.current_stream(flat.device).wait_event(shared_done_evt)
+                    return hc.post_moe_sum(
+                        routed.view_as(x), shared_out.view_as(x), residual, post, comb
+                    )
+                except Exception:
+                    if shared_done_evt is not None:
+                        torch.cuda.current_stream(flat.device).wait_event(shared_done_evt)
+                    elif hasattr(self._shared_executor, "abort"):
+                        self._shared_executor.abort()
+                    raise
         with self._record_function_scope():
             routed, shared = self._run_experts(
                 flat,

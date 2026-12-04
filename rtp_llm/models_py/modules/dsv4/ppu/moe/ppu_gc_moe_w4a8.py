@@ -5,6 +5,7 @@ operator (ppu_fp8_fp4_gc_moe) while keeping RTP's existing overlapped 128x128
 blockwise FP8 shared expert and fused mHC post-sum (BF16 output).
 """
 
+import inspect
 import logging
 import os
 
@@ -210,6 +211,11 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         self._m_tiles = int(os.environ.get("DSV4_PPU_GC_MOE_M_TILES", "2"))
         if self._m_tiles not in (0, 1, 2, 3):
             raise ValueError("GC MoE m_tiles must be 0, 1, 2, or 3")
+        sig_params = inspect.signature(gc_moe.ppu_fp8_fp4_gc_moe).parameters
+        self.supports_fused_hc_combine = (
+            "hc_residual" in sig_params
+            and os.environ.get("DSV4_PPU_GC_MOE_FUSE_COMBINE_HC", "1") != "0"
+        )
 
     def bind_eplb(self, layer_state):
         self._eplb_state = layer_state
@@ -268,6 +274,11 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         active_token_mask=None,
         prepacked_x=False,
         prepacked_routes=False,
+        hc_shared_add=None,
+        hc_residual=None,
+        hc_post=None,
+        hc_comb=None,
+        hc_shared_done_event=None,
     ):
         rows = x.shape[0]
         if self._sym is None:
@@ -304,8 +315,24 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
                     x, indices, weights, self._sym, active_token_mask=active_token_mask
                 )
             out_rows = rows
-        y = torch.empty((out_rows, self.cfg.dim), dtype=torch.bfloat16, device=x.device)
         stats = self._eplb_state.stats if self._eplb_state is not None else None
+        if hc_residual is not None and rows > 0:
+            self._gc_moe.ppu_fp8_fp4_gc_moe(
+                None,
+                (self._w13, self._inv13),
+                (self._w2, self._inv2),
+                self._sym,
+                cumulative_local_expert_recv_stats=stats,
+                activation_clamp=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
+                num_tokens_bound=self._sym.num_max_tokens_per_rank,
+                hc_shared_add=hc_shared_add,
+                hc_residual=hc_residual,
+                hc_post=hc_post,
+                hc_comb=hc_comb,
+                hc_shared_done_event=hc_shared_done_event,
+            )
+            return hc_residual
+        y = torch.empty((out_rows, self.cfg.dim), dtype=torch.bfloat16, device=x.device)
         self._gc_moe.ppu_fp8_fp4_gc_moe(
             y,
             (self._w13, self._inv13),
@@ -315,4 +342,8 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
             activation_clamp=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
             num_tokens_bound=self._sym.num_max_tokens_per_rank,
         )
+        if hc_shared_done_event is not None:
+            torch.cuda.current_stream(x.device).wait_event(hc_shared_done_event)
+        if hc_residual is not None:
+            return hc_residual
         return y[:rows]

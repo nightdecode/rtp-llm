@@ -114,7 +114,7 @@ def plan_eplb_sticky(
     *,
     ep_size: int = 8,
     slots_per_rank: int = 34,
-    split_threshold: float = 28.0,
+    split_threshold: float = 32.0,
 ) -> Tuple[List[int], List[bool], int]:
     """Minimal-Churn Sticky Tile-Aware EPLB planner.
 
@@ -131,13 +131,27 @@ def plan_eplb_sticky(
     logcnt = [1] * e_log
     for _ in range(max(0, extra_budget)):
         best_e = -1
-        best_load = split_threshold
+        best_score = (-1, 0.0)
         for e in range(e_log):
-            if logcnt[e] >= max_dup:
+            k = logcnt[e]
+            if k >= max_dup:
                 continue
-            load = avg_rows[e] / logcnt[e]
-            if load > best_load:
-                best_load = load
+            r = avg_rows[e]
+            load = r / k
+            if load <= split_threshold:
+                continue
+            t_old = k * math.ceil(r / (TILE_ROWS * k))
+            t_new = (k + 1) * math.ceil(r / (TILE_ROWS * (k + 1)))
+            if t_new < t_old:
+                score = (2, load)
+            elif t_new == t_old and load > TILE_ROWS:
+                score = (1, load)
+            elif load > 160.0:
+                score = (0, load)
+            else:
+                continue
+            if score > best_score:
+                best_score = score
                 best_e = e
         if best_e < 0:
             break
@@ -433,10 +447,13 @@ class PpuGCMoEEplbController:
         self._extra_per_rank = max(0, _env_int("DSV4_PPU_GC_MOE_EPLB_EXTRA_PER_RANK", 2))
         self._init_step = max(1, _env_int("DSV4_PPU_GC_MOE_EPLB_INIT_STEP", 4))
         self._wait_poll_steps = max(1, _env_int("DSV4_PPU_GC_MOE_EPLB_WAIT_POLL", 8))
-        self._collect_steps = max(4, _env_int("DSV4_PPU_GC_MOE_EPLB_COLLECT_STEPS", 16))
-        self._steady_interval = max(32, _env_int("DSV4_PPU_GC_MOE_EPLB_INTERVAL", 256))
-        self._split_threshold = _env_float("DSV4_PPU_GC_MOE_EPLB_SPLIT_THRESHOLD", 28.0)
+        self._collect_steps = max(4, _env_int("DSV4_PPU_GC_MOE_EPLB_COLLECT_STEPS", 8))
+        self._regime_poll_steps = max(16, _env_int("DSV4_PPU_GC_MOE_EPLB_REGIME_POLL", 64))
+        self._steady_interval = max(256, _env_int("DSV4_PPU_GC_MOE_EPLB_INTERVAL", 4096))
+        self._split_threshold = _env_float("DSV4_PPU_GC_MOE_EPLB_SPLIT_THRESHOLD", 32.0)
         self._min_gain_ratio = _env_float("DSV4_PPU_GC_MOE_EPLB_MIN_GAIN", 0.05)
+        self._steady_min_gain_ratio = _env_float("DSV4_PPU_GC_MOE_EPLB_STEADY_MIN_GAIN", 0.12)
+        self._min_active_rate = _env_float("DSV4_PPU_GC_MOE_EPLB_MIN_ACTIVE_RATE", 1536.0)
 
         self._layers: List[PpuEplbLayerState] = []
         self._ep_size = 8
@@ -449,6 +466,11 @@ class PpuGCMoEEplbController:
         self._phase = self._PHASE_INIT
         self._next_action_step = self._init_step
         self._last_routes_per_step = 0.0
+        self._deployed_rate = 0.0
+        self._steady_start_step = 0
+        self._last_poll_step = 0
+        self._last_l0_sum = 0
+        self._prev_poll_rate = 0.0
 
     def disable(self) -> None:
         self._enabled = False
@@ -573,19 +595,81 @@ class PpuGCMoEEplbController:
             # Lightweight 8-byte global check on layer 0 stats sum
             s0 = self._layers[0].stats.to(torch.int64).sum().reshape(1)
             dist.all_reduce(s0, op=dist.ReduceOp.SUM, group=group)
-            if int(s0.item()) < 256:
-                self._zero_all_stats()
+            cur_rate = float(int(s0.item())) / float(self._wait_poll_steps)
+            self._zero_all_stats()
+            if cur_rate < self._min_active_rate:
+                # Below high-load floor (idle, Cold 32K, GSM8K, tail-drain): keep existing bijection.
+                self._prev_poll_rate = 0.0
                 self._next_action_step = self._step + self._wait_poll_steps
                 return
-            # Real traffic detected! Reset stats to capture a clean, un-diluted COLLECT window.
-            self._zero_all_stats()
+            if (
+                self._prev_poll_rate <= 0.0
+                or abs(cur_rate - self._prev_poll_rate) > 0.02 * cur_rate
+            ):
+                # Ramp-up still moving: require 2 consecutive polls within <=8% before COLLECT.
+                self._prev_poll_rate = cur_rate
+                self._next_action_step = self._step + self._wait_poll_steps
+                return
+            # Plateau confirmed! If already deployed for this concurrency (within 20%), skip swap.
+            self._prev_poll_rate = 0.0
+            if (
+                self._deployed_rate > 0.0
+                and abs(cur_rate - self._deployed_rate) <= 0.20 * self._deployed_rate
+            ):
+                self._phase = self._PHASE_STEADY
+                self._steady_start_step = self._step
+                self._last_poll_step = self._step
+                self._last_l0_sum = 0
+                self._next_action_step = self._step + self._regime_poll_steps
+                return
             torch.cuda.current_stream(device).synchronize()
             self._phase = self._PHASE_COLLECT
             self._next_action_step = self._step + self._collect_steps
             return
 
-        # COLLECT or STEADY: gather all layers' physical stats in one batched collective
-        window_steps = self._collect_steps if self._phase == self._PHASE_COLLECT else self._steady_interval
+        # Lightweight 8-byte regime-shift poll during STEADY: zero swaps on drain/idle/GSM8K.
+        if (
+            self._phase == self._PHASE_STEADY
+            and (self._step - self._steady_start_step) < self._steady_interval
+        ):
+            s0 = self._layers[0].stats.to(torch.int64).sum().reshape(1)
+            dist.all_reduce(s0, op=dist.ReduceOp.SUM, group=group)
+            cur_l0_sum = int(s0.item())
+            delta_l0 = cur_l0_sum - self._last_l0_sum
+            poll_span = max(1, self._step - self._last_poll_step)
+            self._last_l0_sum = cur_l0_sum
+            self._last_poll_step = self._step
+            cur_rate = float(delta_l0) / float(poll_span)
+            if cur_rate < self._min_active_rate:
+                # Idle/low-load/tail-drain: keep current bijection and return to WAIT.
+                self._zero_all_stats()
+                self._prev_poll_rate = 0.0
+                self._phase = self._PHASE_WAIT
+                self._next_action_step = self._step + self._wait_poll_steps
+                return
+            if (
+                self._deployed_rate > 0.0
+                and cur_rate > 1.20 * self._deployed_rate
+            ):
+                # Genuine high-load step-up: debounce plateau in WAIT before COLLECT.
+                self._zero_all_stats()
+                self._prev_poll_rate = cur_rate
+                self._phase = self._PHASE_WAIT
+                self._next_action_step = self._step + self._wait_poll_steps
+                return
+            # Steady or draining (cur_rate <= 1.20 * _deployed_rate): zero swaps!
+            self._next_action_step = min(
+                self._step + self._regime_poll_steps,
+                self._steady_start_step + self._steady_interval,
+            )
+            return
+
+        # COLLECT or STEADY (>= _steady_interval): gather all layers' physical stats in one batched collective
+        window_steps = (
+            self._collect_steps
+            if self._phase == self._PHASE_COLLECT
+            else max(1, self._step - self._steady_start_step)
+        )
         t0 = time.perf_counter()
         local_stats = torch.stack([s.stats for s in self._layers], dim=0).contiguous()  # [L, slots]
         gathered_stats = [torch.empty_like(local_stats) for _ in range(self._ep_size)]
@@ -595,21 +679,32 @@ class PpuGCMoEEplbController:
         self._zero_all_stats()
 
         total_routes_l0 = int(all_phy_stats[0].sum().item())
-        if total_routes_l0 < max(256, window_steps * 8):
+        routes_per_step = total_routes_l0 / float(window_steps)
+        if routes_per_step < self._min_active_rate:
+            self._prev_poll_rate = 0.0
             self._phase = self._PHASE_WAIT
             self._next_action_step = self._step + self._wait_poll_steps
             return
 
-        routes_per_step = total_routes_l0 / float(window_steps)
-        # In STEADY, if traffic rate shifted significantly (e.g. partial idle gap or bs=8 <-> bs=16
-        # benchmark transition), run a quick clean COLLECT window so avg_rows_per_step is un-diluted.
         if (
             self._phase == self._PHASE_STEADY
-            and self._last_routes_per_step > 0.0
-            and abs(routes_per_step - self._last_routes_per_step) > 0.30 * self._last_routes_per_step
+            and self._deployed_rate > 0.0
+            and routes_per_step < 0.80 * self._deployed_rate
         ):
-            self._phase = self._PHASE_COLLECT
-            self._next_action_step = self._step + self._collect_steps
+            # Ignore drain at steady interval boundary; keep deployed bijection.
+            self._steady_start_step = self._step
+            self._last_poll_step = self._step
+            self._last_l0_sum = 0
+            self._next_action_step = self._step + self._regime_poll_steps
+            return
+        if (
+            self._phase == self._PHASE_STEADY
+            and self._deployed_rate > 0.0
+            and routes_per_step > 1.20 * self._deployed_rate
+        ):
+            self._prev_poll_rate = routes_per_step
+            self._phase = self._PHASE_WAIT
+            self._next_action_step = self._step + self._wait_poll_steps
             return
 
         self._last_routes_per_step = routes_per_step
@@ -639,7 +734,16 @@ class PpuGCMoEEplbController:
             new_max = evaluate_layout_max_cost(
                 avg_rows, new_phy2log, new_active, state.ep_size, state.slots_per_rank
             )
-            if new_max <= (1.0 - self._min_gain_ratio) * cur_max or (cur_max - new_max) >= 1.5:
+            is_steady_replan = self._phase == self._PHASE_STEADY
+            gain_ok = (
+                new_max <= (1.0 - self._steady_min_gain_ratio) * cur_max
+                if is_steady_replan
+                else (
+                    new_max <= (1.0 - self._min_gain_ratio) * cur_max
+                    or (cur_max - new_max) >= 1.5
+                )
+            )
+            if gain_ok:
                 map_cpu, cnt_cpu = build_to_physical_map(new_phy2log, new_active, state.e_log, DUP_MAX)
                 plans.append((state, new_phy2log, new_active, map_cpu, cnt_cpu, moved, cur_max, new_max))
 
@@ -685,5 +789,9 @@ class PpuGCMoEEplbController:
                 t_swap_ms,
             )
 
+        self._deployed_rate = routes_per_step
         self._phase = self._PHASE_STEADY
-        self._next_action_step = self._step + self._steady_interval
+        self._steady_start_step = self._step
+        self._last_poll_step = self._step
+        self._last_l0_sum = 0
+        self._next_action_step = self._step + self._regime_poll_steps

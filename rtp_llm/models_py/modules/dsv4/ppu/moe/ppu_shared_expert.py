@@ -299,6 +299,7 @@ class PpuSharedExpertExecutor(SharedExpertExecutor):
         self._out = None
         self._stream_pool = stream_pool
         self._stream = None
+        self._done_event = None
         self.name = "ppu_overlap" if stream_pool is not None else "ppu_sequential"
 
     def prepare(self, shared_experts):
@@ -326,6 +327,8 @@ class PpuSharedExpertExecutor(SharedExpertExecutor):
                 else shared_experts.w13.weight.device
             )
             self._stream = self._stream_pool.get("shared_expert", device)
+            if self._done_event is None:
+                self._done_event = torch.cuda.Event()
         self._shared = shared_experts
 
     def start(self, shared_experts, x, *, input_quantized=None):
@@ -382,6 +385,26 @@ class PpuSharedExpertExecutor(SharedExpertExecutor):
         if self._stream is not None:
             torch.cuda.current_stream(self._stream.device).wait_stream(self._stream)
         self._out = self._gate_up = None
+
+    def detach_for_combine(self):
+        """Return ``(shared_out, done_event)`` without joining ``self._stream`` now.
+
+        The caller must pass ``done_event`` (when not None) to a downstream kernel
+        that waits on it before reading ``shared_out`` on the current stream.
+        """
+        if self.staged or self._gate_up is not None:
+            raise RuntimeError("Staged shared executor cannot detach before finish")
+        if self._out is None:
+            raise RuntimeError("PPU shared executor has no pending output")
+        out, self._out = self._out, None
+        if self._stream is None:
+            return out, None
+        if self._done_event is None:
+            self._done_event = torch.cuda.Event()
+        self._done_event.record(self._stream)
+        if not torch.cuda.is_current_stream_capturing():
+            out.record_stream(torch.cuda.current_stream(out.device))
+        return out, self._done_event
 
     def finish(self):
         if self._gate_up is not None:

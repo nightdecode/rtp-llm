@@ -1,5 +1,7 @@
 """Decode preparation on model-owned streams with unchanged math and pools."""
 
+import os
+
 import torch
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import CSA_KV, HCA_KV, SWA_KV
 from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.decode.compute_qkv import (
@@ -60,10 +62,15 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
         and swa_slots is not None
         and swa_slots.numel() > 0
     )
+    defer_csa_compressor = (
+        attn.compress_ratio == 4
+        and attn.indexer is not None
+        and os.environ.get("DSV4_PPU_DECODE_CSA_DEFER_COMP", "1") != "0"
+    )
     active = []
     if not will_write_swa_inline:
         active.append(streams["kv"])
-    if attn.compress_ratio:
+    if attn.compress_ratio and not defer_csa_compressor:
         active.append(streams["compressor"])
     if attn.indexer is not None:
         active.append(streams["indexer"])
@@ -122,7 +129,7 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
                 if kv is None:
                     kv = decode_compute_kv(attn, x, freqs)
                 attn._decode_write_swa_fp8(kv, bsz, q_len, metadata)
-        if attn.compress_ratio:
+        if attn.compress_ratio and not defer_csa_compressor:
             with torch.cuda.stream(streams["compressor"]):
                 attn._decode_update_compressor(
                     x, bsz, q_len, start_pos, position_ids, metadata
@@ -174,6 +181,19 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
                 bsz, q_len, attn.n_heads, attn.head_dim
             )
             q = q_norm_rope(q, freqs, attn.rope_head_dim, eps=attn.eps)
+        if defer_csa_compressor:
+            # Keep 245 KiB TSM kv_comp off w_qkv/wq_b/indexer_prefetch; hides
+            # completely inside the ~150 us FP4 Indexer tail before FlashMLA.
+            comp_stream = streams["compressor"]
+            comp_stream.wait_stream(current)
+            active.append(comp_stream)
+            if not capturing:
+                for tensor in (x, freqs, start_pos, position_ids):
+                    tensor.record_stream(comp_stream)
+            with torch.cuda.stream(comp_stream):
+                attn._decode_update_compressor(
+                    x, bsz, q_len, start_pos, position_ids, metadata
+                )
     finally:
         # Also join partially submitted work before the caller unbinds pools
         # or releases intermediates after an exception.
