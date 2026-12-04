@@ -1,5 +1,8 @@
 # PPU SDK 2.2.0 / CUDA 13.0 / alios7u2 / Python 3.12 / torch 2.11.0.
 # PPU JIT runtime wheels (Python 3.12, Linux x86_64).
+gc-moe @ https://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.7.0+60a74a5.ppu-py3-none-any.whl#sha256=f32b70ed37c3df4a9cfbd65ae168232a73a32c6a7dc6c203970f8aced621439c \
+    --hash=sha256:f32b70ed37c3df4a9cfbd65ae168232a73a32c6a7dc6c203970f8aced621439c
+    # via -r requirements_torch_ppu.txt
 tilelang==0.1.13 \
     --hash=sha256:a6f0a90330d7abaae9aac56c27935fcfb4a5b27bbbbe9aaa918cf2245aecdd0e
 ml-dtypes==0.5.4 \
@@ -853,8 +856,8 @@ decorator==5.3.1 \
 deep-ep @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_ep/2.2.1+v0.1.0.ppu2.2.0/deep_ep-2.2.1+cu130torch2.11.0alios7u2oe-cp312-cp312-linux_x86_64.whl#sha256=e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda \
     --hash=sha256:e02ca174935722009cb89180bed021caf092f37b32fe5bdd75d388aaa7ff1fda
     # via -r work/requirements.in
-deep-gemm @ https://artlab.alibaba-inc.com/1/pypi/simple/deep-gemm/deep_gemm-1.1.0+v1.1.0.ge2eb25f73190.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=6e09507c1a6c49143d04a4a4d1d21304bc15dd475a65adf914056f9cfe68edd6 \
-    --hash=sha256:6e09507c1a6c49143d04a4a4d1d21304bc15dd475a65adf914056f9cfe68edd6
+deep-gemm @ https://artlab.alibaba-inc.com/1/pypi/simple/deep-gemm/deep_gemm-1.1.0+v1.1.0.g890b4f3047a7.cu130torch2.11.0alios7u2oe.ppu2.2.0-cp312-cp312-linux_x86_64.whl#sha256=2380a73a45d309e64d6628a73e1881b591e1c801803e3074d03ca7d2f0acd783 \
+    --hash=sha256:2380a73a45d309e64d6628a73e1881b591e1c801803e3074d03ca7d2f0acd783
     # via -r work/requirements.in
 deep-gemm-mega @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/ppu/deep_gemm_mega-2.1.0%2Bppu2.2.0.torch2.11.cu130.r2-cp312-cp312-linux_x86_64.whl#sha256=15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277 \
     --hash=sha256:15f0417db43792e77233ab2752ff9208c1da7c43a6fe924b4bad89faf25af277
