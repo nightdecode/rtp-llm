@@ -241,6 +241,14 @@ class PpuDecodeProvider(PpuModuleProvider):
             except ImportError:
                 pass
 
+    def disable_eplb(self) -> None:
+        if self._gc_resources is not None and getattr(self._gc_resources, "eplb", None) is not None:
+            self._gc_resources.eplb.disable()
+
+    def on_decode_step_done(self) -> None:
+        if self._gc_resources is not None and getattr(self._gc_resources, "eplb", None) is not None:
+            self._gc_resources.eplb.on_decode_step_done()
+
     def run_bf16_fp32_linear(self, default_factory, *args, **kwargs):
         del default_factory
         if len(args) == 2:

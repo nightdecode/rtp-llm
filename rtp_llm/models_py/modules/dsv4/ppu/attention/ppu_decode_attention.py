@@ -38,7 +38,31 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
         freqs = decode_select_freqs(attn, position_ids)
     current = torch.cuda.current_stream(x.device)
     capturing = torch.cuda.is_current_stream_capturing()
-    active = [streams["kv"]]
+    from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import (
+        PpuFp8Linear,
+    )
+
+    use_merged_qkv_quant = (
+        attn._decode_qkv_projection is not None
+        and getattr(attn, "_fuse_qkv_quant", False)
+        and type(attn.wq_b) is PpuFp8Linear
+        and attn.wq_b.quantization == "v2_column"
+    )
+    swa_cache = attn._pool_view_3d_fp8(SWA_KV) if use_merged_qkv_quant else None
+    swa_slots = (
+        metadata.pool_write_slot_mappings.get(SWA_KV)
+        if use_merged_qkv_quant
+        else None
+    )
+    will_write_swa_inline = (
+        use_merged_qkv_quant
+        and swa_cache is not None
+        and swa_slots is not None
+        and swa_slots.numel() > 0
+    )
+    active = []
+    if not will_write_swa_inline:
+        active.append(streams["kv"])
     if attn.compress_ratio:
         active.append(streams["compressor"])
     if attn.indexer is not None:
@@ -48,6 +72,7 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
         if not capturing:
             for tensor in (x, freqs, start_pos, position_ids):
                 tensor.record_stream(stream)
+    cmp_already_global = [False]
     try:
         qr, kv, q_quantized = None, None, None
         swa_written = False
@@ -71,22 +96,8 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
                     *input_quantized
                 ).view(bsz, q_len, 1536)
             )
-            from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import (
-                PpuFp8Linear,
-            )
-
-            if (
-                getattr(attn, "_fuse_qkv_quant", False)
-                and type(attn.wq_b) is PpuFp8Linear
-                and attn.wq_b.quantization == "v2_column"
-            ):
-                swa_cache = attn._pool_view_3d_fp8(SWA_KV)
-                swa_slots = metadata.pool_write_slot_mappings.get(SWA_KV)
-                swa_written = (
-                    swa_cache is not None
-                    and swa_slots is not None
-                    and swa_slots.numel() > 0
-                )
+            if use_merged_qkv_quant:
+                swa_written = will_write_swa_inline
                 qr, kv, q_quantized = normalize_decode_qkv(
                     raw,
                     attn.q_norm,
@@ -102,13 +113,14 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
                 qr, kv = normalize_decode_qkv(
                     raw, attn.q_norm, attn.kv_norm, freqs, attn.eps
                 )
-            streams["kv"].wait_stream(current)
-            if not capturing:
-                kv.record_stream(streams["kv"])
-        with torch.cuda.stream(streams["kv"]):
-            if kv is None:
-                kv = decode_compute_kv(attn, x, freqs)
             if not swa_written:
+                streams["kv"].wait_stream(current)
+                if not capturing:
+                    kv.record_stream(streams["kv"])
+        if not swa_written:
+            with torch.cuda.stream(streams["kv"]):
+                if kv is None:
+                    kv = decode_compute_kv(attn, x, freqs)
                 attn._decode_write_swa_fp8(kv, bsz, q_len, metadata)
         if attn.compress_ratio:
             with torch.cuda.stream(streams["compressor"]):
@@ -127,6 +139,17 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
                 indexer_options["q_producer_stream"] = current
             if indexer_prefetched is not None:
                 indexer_options["prefetched"] = indexer_prefetched
+            if q_quantized is not None and getattr(
+                attn, "_decode_supports_q_quantized_indexer", False
+            ):
+                indexer_options["q_quantized"] = q_quantized
+                if not capturing:
+                    for t in q_quantized:
+                        t.record_stream(streams["indexer"])
+            if attn.compress_ratio == 4 and getattr(
+                attn, "_decode_supports_fused_topk_translate", False
+            ):
+                indexer_options["translate_status"] = cmp_already_global
             if not capturing:
                 qr.record_stream(streams["indexer"])
             with torch.cuda.stream(streams["indexer"]):
@@ -168,7 +191,18 @@ def decode_attention_overlap(attn, x, metadata, streams, *, input_quantized=None
             tag = HCA_KV
         else:
             raise ValueError("Unsupported PPU Decode compression ratio")
-        output = attn._forward_decode_compressed(
-            q, indices, bsz, q_len, metadata, cmp_attn_type=tag
-        )
+        if cmp_already_global[0]:
+            output = attn._forward_decode_compressed(
+                q,
+                indices,
+                bsz,
+                q_len,
+                metadata,
+                cmp_attn_type=tag,
+                cmp_already_global=True,
+            )
+        else:
+            output = attn._forward_decode_compressed(
+                q, indices, bsz, q_len, metadata, cmp_attn_type=tag
+            )
     return decode_output_proj(attn, output, freqs, bsz, q_len)

@@ -409,6 +409,202 @@ __global__ void rejection_sampling_kernel(DType*         draft_probs,
         target_token_ids[(row_idx * (num_speculative_tokens + 1) + pos) * target_token_stride + target_token_stride - 1];
     const IdType residual_target_id = target_probs_point_mass ? pos_target_token_id : IdType(0);
 
+    if constexpr (std::is_same<DType, float>::value && VEC_SIZE == 4 && BLOCK_THREADS == 1024) {
+        if (!target_candidate_ids && !draft_probs_point_mass && !target_probs_point_mass
+            && pos != num_speculative_tokens) {
+            constexpr uint32_t kWarps = BLOCK_THREADS / 32u;
+            const uint32_t     warp   = tx >> 5;
+            const uint32_t     lane   = tx & 31u;
+            const uint32_t     V      = static_cast<uint32_t>(target_vocab_size);
+            const float*       q_row  = target_probs + pos_target_row_offset;
+            const float*       p_row  = draft_probs + pos_draft_row_offset;
+            const bool         aq4    = ((reinterpret_cast<uintptr_t>(q_row) & 15u) == 0u);
+            const bool         ap4    = ((reinterpret_cast<uintptr_t>(p_row) & 15u) == 0u);
+            const uint32_t     w_stride = (((V + kWarps - 1u) / kWarps) + 127u) & ~127u;
+            const uint32_t     w_start  = warp * w_stride;
+            const uint32_t     w_end    = (w_start + w_stride < V) ? (w_start + w_stride) : V;
+
+            __shared__ float    s_wsum[kWarps];
+            __shared__ float    s_winc[kWarps];
+            __shared__ float    s_tot;
+            __shared__ float    s_u;
+            __shared__ uint32_t s_win_w;
+            __shared__ int32_t  s_last_pos;
+            if (tx == 0u) s_last_pos = -1;
+            __syncthreads();
+
+            float   t_sum = 0.0f;
+            int32_t t_lp  = -1;
+            for (uint32_t base = w_start; base < w_end; base += 128u) {
+                const uint32_t off = base + lane * 4u;
+                if (off >= w_end) continue;
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                if (aq4 && off + 4u <= w_end) {
+                    const float4 qv = *reinterpret_cast<const float4*>(q_row + off);
+                    q0 = qv.x; q1 = qv.y; q2 = qv.z; q3 = qv.w;
+                } else {
+                    if (off + 0u < w_end) q0 = q_row[off + 0u];
+                    if (off + 1u < w_end) q1 = q_row[off + 1u];
+                    if (off + 2u < w_end) q2 = q_row[off + 2u];
+                    if (off + 3u < w_end) q3 = q_row[off + 3u];
+                }
+                if (ap4 && off + 4u <= w_end) {
+                    const float4 pv = *reinterpret_cast<const float4*>(p_row + off);
+                    p0 = pv.x; p1 = pv.y; p2 = pv.z; p3 = pv.w;
+                } else {
+                    if (off + 0u < w_end) p0 = p_row[off + 0u];
+                    if (off + 1u < w_end) p1 = p_row[off + 1u];
+                    if (off + 2u < w_end) p2 = p_row[off + 2u];
+                    if (off + 3u < w_end) p3 = p_row[off + 3u];
+                }
+                const float r0 = fmaxf(q0 - p0, 0.0f);
+                const float r1 = fmaxf(q1 - p1, 0.0f);
+                const float r2 = fmaxf(q2 - p2, 0.0f);
+                const float r3 = fmaxf(q3 - p3, 0.0f);
+                t_sum += (r0 + r1) + (r2 + r3);
+                if (r3 > 0.0f) t_lp = static_cast<int32_t>(off + 3u);
+                else if (r2 > 0.0f) t_lp = static_cast<int32_t>(off + 2u);
+                else if (r1 > 0.0f) t_lp = static_cast<int32_t>(off + 1u);
+                else if (r0 > 0.0f) t_lp = static_cast<int32_t>(off + 0u);
+            }
+            float ws = t_sum;
+            ws += __shfl_xor_sync(0xFFFFFFFFu, ws, 16);
+            ws += __shfl_xor_sync(0xFFFFFFFFu, ws, 8);
+            ws += __shfl_xor_sync(0xFFFFFFFFu, ws, 4);
+            ws += __shfl_xor_sync(0xFFFFFFFFu, ws, 2);
+            ws += __shfl_xor_sync(0xFFFFFFFFu, ws, 1);
+            if (lane == 0u) s_wsum[warp] = ws;
+            if (t_lp >= 0) atomicMax(&s_last_pos, t_lp);
+            __syncthreads();
+
+            if (warp == 0u) {
+                const float wv = (lane < kWarps) ? s_wsum[lane] : 0.0f;
+                float       wi = wv;
+#pragma unroll
+                for (uint32_t sh = 1u; sh < 32u; sh <<= 1) {
+                    const float n = __shfl_up_sync(0xFFFFFFFFu, wi, sh);
+                    if (lane >= sh) wi += n;
+                }
+                if (lane < kWarps) s_winc[lane] = wi;
+                const float tot = __shfl_sync(0xFFFFFFFFu, wi, kWarps - 1u);
+                const int   residual_uniform_index =
+                    valid_draft_lengths ? num_speculative_tokens : min(pos + 1, num_speculative_tokens);
+                const float    u   = uniform_samples[row_idx * (num_speculative_tokens + 1) + residual_uniform_index] * tot;
+                const uint32_t hit = __ballot_sync(0xFFFFFFFFu, (lane < kWarps) && (wi >= u) && (wv > 0.0f));
+                if (lane == 0u) {
+                    s_tot   = tot;
+                    s_u     = u;
+                    s_win_w = (hit != 0u) ? static_cast<uint32_t>(__ffs(static_cast<int>(hit)) - 1) : kWarps;
+                }
+            }
+            __syncthreads();
+
+            const float    tot   = s_tot;
+            const uint32_t win_w = s_win_w;
+            if (tot <= 0.0f || win_w >= kWarps) {
+                if (tx == 0u) {
+                    const IdType out_tok = (tot <= 0.0f) ? pos_target_token_id :
+                                           (s_last_pos >= 0 ? static_cast<IdType>(s_last_pos) : pos_target_token_id);
+                    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = out_tok;
+                    for (int p_idx = pos + 1; p_idx < num_speculative_tokens + 1; ++p_idx) {
+                        output_token_ids[row_idx * (num_speculative_tokens + 1) + p_idx] = -1;
+                    }
+                    if (finalize_outputs) {
+                        finalizeSpecAcceptRow(output_token_ids,
+                                              output_accepted_token_num,
+                                              draft_token_ids,
+                                              target_token_ids,
+                                              target_token_stride,
+                                              force_mask,
+                                              static_cast<int>(row_idx),
+                                              num_speculative_tokens,
+                                              valid_length);
+                    }
+                }
+                return;
+            }
+            if (warp == win_w) {
+                const float u       = s_u;
+                float       cdf     = (win_w > 0u) ? s_winc[win_w - 1u] : 0.0f;
+                int32_t     sampled = static_cast<int32_t>(V);
+                for (uint32_t base = w_start; base < w_end; base += 128u) {
+                    const uint32_t off = base + lane * 4u;
+                    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                    if (off < w_end) {
+                        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+                        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                        if (aq4 && off + 4u <= w_end) {
+                            const float4 qv = *reinterpret_cast<const float4*>(q_row + off);
+                            q0 = qv.x; q1 = qv.y; q2 = qv.z; q3 = qv.w;
+                        } else {
+                            if (off + 0u < w_end) q0 = q_row[off + 0u];
+                            if (off + 1u < w_end) q1 = q_row[off + 1u];
+                            if (off + 2u < w_end) q2 = q_row[off + 2u];
+                            if (off + 3u < w_end) q3 = q_row[off + 3u];
+                        }
+                        if (ap4 && off + 4u <= w_end) {
+                            const float4 pv = *reinterpret_cast<const float4*>(p_row + off);
+                            p0 = pv.x; p1 = pv.y; p2 = pv.z; p3 = pv.w;
+                        } else {
+                            if (off + 0u < w_end) p0 = p_row[off + 0u];
+                            if (off + 1u < w_end) p1 = p_row[off + 1u];
+                            if (off + 2u < w_end) p2 = p_row[off + 2u];
+                            if (off + 3u < w_end) p3 = p_row[off + 3u];
+                        }
+                        r0 = fmaxf(q0 - p0, 0.0f);
+                        r1 = fmaxf(q1 - p1, 0.0f);
+                        r2 = fmaxf(q2 - p2, 0.0f);
+                        r3 = fmaxf(q3 - p3, 0.0f);
+                    }
+                    const float t4 = (r0 + r1) + (r2 + r3);
+                    float       li = t4;
+#pragma unroll
+                    for (uint32_t sh = 1u; sh < 32u; sh <<= 1) {
+                        const float n = __shfl_up_sync(0xFFFFFFFFu, li, sh);
+                        if (lane >= sh) li += n;
+                    }
+                    const float c_tot = __shfl_sync(0xFFFFFFFFu, li, 31);
+                    if (cdf + c_tot >= u) {
+                        const float bp   = cdf + (li - t4);
+                        int32_t     cand = static_cast<int32_t>(V);
+                        if (r0 > 0.0f && bp + r0 >= u) cand = static_cast<int32_t>(off + 0u);
+                        else if (r1 > 0.0f && bp + r0 + r1 >= u) cand = static_cast<int32_t>(off + 1u);
+                        else if (r2 > 0.0f && bp + r0 + r1 + r2 >= u) cand = static_cast<int32_t>(off + 2u);
+                        else if (r3 > 0.0f && bp + t4 >= u) cand = static_cast<int32_t>(off + 3u);
+                        const uint32_t cmask = __ballot_sync(0xFFFFFFFFu, cand < static_cast<int32_t>(V));
+                        if (cmask != 0u) {
+                            const uint32_t fl = static_cast<uint32_t>(__ffs(static_cast<int>(cmask)) - 1);
+                            sampled           = __shfl_sync(0xFFFFFFFFu, cand, fl);
+                            break;
+                        }
+                    }
+                    cdf += c_tot;
+                }
+                if (lane == 0u) {
+                    const IdType out_tok = (sampled < static_cast<int32_t>(V)) ? static_cast<IdType>(sampled) :
+                                           (s_last_pos >= 0 ? static_cast<IdType>(s_last_pos) : pos_target_token_id);
+                    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = out_tok;
+                    for (int p_idx = pos + 1; p_idx < num_speculative_tokens + 1; ++p_idx) {
+                        output_token_ids[row_idx * (num_speculative_tokens + 1) + p_idx] = -1;
+                    }
+                    if (finalize_outputs) {
+                        finalizeSpecAcceptRow(output_token_ids,
+                                              output_accepted_token_num,
+                                              draft_token_ids,
+                                              target_token_ids,
+                                              target_token_stride,
+                                              force_mask,
+                                              static_cast<int>(row_idx),
+                                              num_speculative_tokens,
+                                              valid_length);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     // sample from relu(target_probs - draft_probs)
     DType                              sum_relu_q_minus_p(0);
     flashinfer::vec_t<DType, VEC_SIZE> q_vec, p_vec;

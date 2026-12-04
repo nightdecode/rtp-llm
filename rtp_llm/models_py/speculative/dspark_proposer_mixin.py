@@ -289,47 +289,93 @@ class DSparkProposerMixin:
             raise RuntimeError(
                 "DSpark commit requires prefix_lengths with one value per request"
             )
-        prefix_lengths = prefix_lengths_source[:batch_size].to(
-            device=device, dtype=torch.long
-        )
-        lengths = lengths_source[:batch_size].to(device=device, dtype=torch.long)
-        starts = lengths.cumsum(0) - lengths
-
-        # Under prefill CP the framework rewrites input_lengths to rank-local
-        # chunk lengths; committed ends are global sequence positions, so read
-        # the pre-split lengths back off the CP metadata when present.  (For
-        # dense forwards the metadata is absent or equals input_lengths.)
-        committed_lengths = lengths
         cp_info = getattr(attention_inputs, "context_parallel_info", None)
         global_lengths = (
             optional_tensor(getattr(cp_info, "prefill_actual_input_lengths_cpu", None))
             if cp_info is not None
             else None
         )
-        if global_lengths is not None and int(global_lengths.numel()) >= batch_size:
-            committed_lengths = global_lengths[:batch_size].to(
+        cp_padding_active = (
+            getattr(self, "_dspark_commit_cp_enabled", False)
+            and cp_info is not None
+            and optional_tensor(getattr(cp_info, "prefill_qkv_padding_mask", None)) is not None
+        )
+        fused_commit = None
+        if (
+            global_lengths is None
+            and not cp_padding_active
+            and (
+                type(self).map_commit_rows is DSparkProposerMixin.map_commit_rows
+                or getattr(self, "_dspark_allow_fused_commit_meta", False)
+            )
+            and prefix_lengths_source.device == device
+            and lengths_source.device == device
+        ):
+            try:
+                from rtp_llm.models_py.kernels.ppu.jit.ppu_dspark_meta_fused import (
+                    try_fused_dspark_commit_meta,
+                )
+
+                fused_commit = try_fused_dspark_commit_meta(
+                    prefix_lengths_source[:batch_size],
+                    lengths_source[:batch_size],
+                    row_count,
+                )
+            except Exception:
+                fused_commit = None
+
+        if fused_commit is not None:
+            committed_ends_i32, req, positions, safe_positions = fused_commit
+            commit_ctx = None
+            main_x = self.combine_hidden_states(features)
+            self._dspark_cached_safe_pos = safe_positions
+            try:
+                self.commit_feature_rows(
+                    main_x,
+                    req,
+                    positions,
+                    committed_ends_i32,
+                    inputs,
+                    commit_ctx=commit_ctx,
+                )
+            finally:
+                self._dspark_cached_safe_pos = None
+        else:
+            prefix_lengths = prefix_lengths_source[:batch_size].to(
                 device=device, dtype=torch.long
             )
-        committed_ends = prefix_lengths + committed_lengths
+            lengths = lengths_source[:batch_size].to(device=device, dtype=torch.long)
+            starts = lengths.cumsum(0) - lengths
 
-        # Row windows are the plain prefix sum of the standard input_lengths;
-        # positions continue each request's committed prefix. All rows are
-        # payload — the commit call's geometry is exactly its row layout
-        # (models with a different engine-supplied layout override
-        # map_commit_rows).
-        req, positions, commit_ctx = self.map_commit_rows(
-            starts, lengths, committed_ends, row_count, inputs
-        )
+            # Under prefill CP the framework rewrites input_lengths to rank-local
+            # chunk lengths; committed ends are global sequence positions, so read
+            # the pre-split lengths back off the CP metadata when present.  (For
+            # dense forwards the metadata is absent or equals input_lengths.)
+            committed_lengths = lengths
+            if global_lengths is not None and int(global_lengths.numel()) >= batch_size:
+                committed_lengths = global_lengths[:batch_size].to(
+                    device=device, dtype=torch.long
+                )
+            committed_ends = prefix_lengths + committed_lengths
 
-        main_x = self.combine_hidden_states(features)
-        self.commit_feature_rows(
-            main_x,
-            req,
-            positions,
-            committed_ends.to(torch.int32),
-            inputs,
-            commit_ctx=commit_ctx,
-        )
+            # Row windows are the plain prefix sum of the standard input_lengths;
+            # positions continue each request's committed prefix. All rows are
+            # payload — the commit call's geometry is exactly its row layout
+            # (models with a different engine-supplied layout override
+            # map_commit_rows).
+            req, positions, commit_ctx = self.map_commit_rows(
+                starts, lengths, committed_ends, row_count, inputs
+            )
+
+            main_x = self.combine_hidden_states(features)
+            self.commit_feature_rows(
+                main_x,
+                req,
+                positions,
+                committed_ends.to(torch.int32),
+                inputs,
+                commit_ctx=commit_ctx,
+            )
         # The fixed-width commit CUDA graph owns a row-aligned output buffer even
         # though the executor only needs this call's KV-cache side effect.
         return PyModelOutputs(main_x)
@@ -370,26 +416,51 @@ class DSparkProposerMixin:
             raise RuntimeError(
                 "DSpark requires prefix_lengths with one value per request"
             )
-        prefix_lengths = (
-            prefix_lengths_source[:batch_size].to(device=device, dtype=torch.int32)
-            if prefix_lengths_source is not None
-            else torch.empty(0, dtype=torch.int32, device=device)
-        )
+        fused_propose = None
+        if (
+            batch_size > 0
+            and prefix_lengths_source is not None
+            and prefix_lengths_source.device == device
+            and inputs.input_ids.device == device
+        ):
+            try:
+                from rtp_llm.models_py.kernels.ppu.jit.ppu_dspark_meta_fused import (
+                    try_fused_dspark_propose_meta,
+                )
 
-        raw_ids = inputs.input_ids.to(device=device, dtype=torch.int32).view(
-            batch_size, width
-        )
-        query_ids = torch.full_like(raw_ids, self._dspark_noise_token_id)
-        if batch_size > 0:
-            query_ids[:, 0].copy_(raw_ids[:, 0])
-        query_positions = prefix_lengths.to(torch.long).view(batch_size, 1)
-        query_positions = query_positions + torch.arange(
-            width, device=device, dtype=torch.long
-        ).view(1, width)
+                fused_propose = try_fused_dspark_propose_meta(
+                    prefix_lengths_source,
+                    inputs.input_ids,
+                    batch_size,
+                    width,
+                    self._dspark_noise_token_id,
+                )
+            except Exception:
+                fused_propose = None
 
-        # Live requests always carry a non-empty committed prefix (at least
-        # the anchor's context); zero-prefix slots are CUDA-graph padding.
-        active_requests = prefix_lengths > 0
+        if fused_propose is not None:
+            prefix_lengths, query_ids, query_positions, active_requests = fused_propose
+        else:
+            prefix_lengths = (
+                prefix_lengths_source[:batch_size].to(device=device, dtype=torch.int32)
+                if prefix_lengths_source is not None
+                else torch.empty(0, dtype=torch.int32, device=device)
+            )
+
+            raw_ids = inputs.input_ids.to(device=device, dtype=torch.int32).view(
+                batch_size, width
+            )
+            query_ids = torch.full_like(raw_ids, self._dspark_noise_token_id)
+            if batch_size > 0:
+                query_ids[:, 0].copy_(raw_ids[:, 0])
+            query_positions = prefix_lengths.to(torch.long).view(batch_size, 1)
+            query_positions = query_positions + torch.arange(
+                width, device=device, dtype=torch.long
+            ).view(1, width)
+
+            # Live requests always carry a non-empty committed prefix (at least
+            # the anchor's context); zero-prefix slots are CUDA-graph padding.
+            active_requests = prefix_lengths > 0
 
         hidden = self.forward_query_block(
             query_ids,

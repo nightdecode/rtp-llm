@@ -1,5 +1,7 @@
 """PPU-owned runtime buffer sizes and operator binding."""
 
+import os
+
 import torch
 
 from rtp_llm.models_py.model_desc.deepseek_v4_ppu.base_model import DeepSeekV4Model, Dsv4SharedRuntimeBufferStore, Dsv4MtpHiddenBufferSpec
@@ -24,6 +26,13 @@ class PpuDeepSeekV4Model(DeepSeekV4Model):
         provider = kwargs.pop("platform_provider", None)
         if provider is None:
             provider = build_provider(model_config, parallelism_config, moe_config, max_generate_batch_size)
+        role_name = getattr(getattr(parallelism_config, "role_type", None), "name", None)
+        if (
+            getattr(model_config, "model_type", None) in ("deepseek_v4_dspark", "deepseek_v4_mtp")
+            or role_name == "PREFILL"
+        ):
+            if hasattr(provider, "disable_eplb"):
+                provider.disable_eplb()
         super().__init__(model_config, parallelism_config, weights, moe_config, max_generate_batch_size,
                          platform_provider=provider, **kwargs)
         self._prefill_scheduler_chunked = (getattr(model_config, "_ppu_prefill_chunk_size", 0) or 0) > 0
@@ -141,3 +150,24 @@ class PpuDeepSeekV4Model(DeepSeekV4Model):
                 device,
                 mtp_last_hidden_capacity,
             )
+
+    def forward(self, inputs, fmha_impl=None):
+        out = super().forward(inputs, fmha_impl=fmha_impl)
+        if (
+            getattr(self, "_is_decode_role", False)
+            and getattr(self, "kv_cache", None) is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and os.environ.get("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD") != "1"
+        ):
+            provider = getattr(self, "_platform_provider", None)
+            if provider is not None and hasattr(provider, "on_decode_step_done"):
+                provider.on_decode_step_done()
+        return out
+
+    def on_cuda_graph_replay(self, graph_key: int, inputs) -> None:
+        """Run zero-sync EP8 EPLB hook serially on main thread between Decode steps."""
+        del graph_key, inputs
+        provider = getattr(self, "_platform_provider", None)
+        if provider is None or not hasattr(provider, "on_decode_step_done"):
+            return
+        provider.on_decode_step_done()

@@ -10,6 +10,8 @@ Measured on ZW-M890P (B=8, rank=256, V=129280, CUDA Graph):
   fused Tensor-Cell kernel   :  51.5 us/step (257 us / 5 steps, 2.08x speedup, -278.5 us/step)
 """
 
+import os
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -452,6 +454,132 @@ def _dspark_markov_sample_from_chunks(
 
 _STOCH_SCRATCH = {}
 _STOCH_CHUNK = 1024
+_MARKOV_CUH = ('"' + str(Path(__file__).with_name("ppu_dspark_markov_fused.cuh")) + '"',)
+_MARKOV_TAIL_CACHE = {}
+_MARKOV_STAGE1_CACHE = {}
+
+_MARKOV_STAGE1_TEMPLATE = """
+if (grid_blocks > 0 && batch > 0 && vocab > 0) {
+    ppu_dspark_markov_fused::dspark_markov_tc02_stage1_kernel<{K_DIM}><<<grid_blocks, 256, 0, stream>>>(
+        prev_tokens,
+        reinterpret_cast<const uint16_t*>(w1),
+        reinterpret_cast<const uint16_t*>(w2),
+        prop,
+        inv_temp,
+        out,
+        part_max,
+        part_sum,
+        vocab,
+        w1_vocab,
+        batch,
+        stride_w1_v,
+        stride_w2_v,
+        stride_prop_b,
+        stride_out_b,
+        stride_part_b
+    );
+}
+"""
+
+
+def _get_markov_stage1_rt(k_dim: int):
+    rt = _MARKOV_STAGE1_CACHE.get(k_dim)
+    if rt is not None:
+        return rt
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
+
+    rt = compile_and_load(
+        name=f"rtp_dsv4_markov_tc02_s1_k{k_dim}_v2",
+        keys={"K_DIM": str(k_dim)},
+        includes=_MARKOV_CUH,
+        arg_defs=(
+            ("prev_tokens", torch.int64),
+            ("w1", torch.bfloat16),
+            ("w2", torch.bfloat16),
+            ("prop", torch.float32),
+            ("inv_temp", torch.float32),
+            ("out", torch.float32),
+            ("part_max", torch.float32),
+            ("part_sum", torch.float32),
+            ("vocab", int),
+            ("w1_vocab", int),
+            ("batch", int),
+            ("stride_w1_v", int),
+            ("stride_w2_v", int),
+            ("stride_prop_b", int),
+            ("stride_out_b", int),
+            ("stride_part_b", int),
+            ("grid_blocks", int),
+            ("stream", torch.cuda.Stream),
+        ),
+        template=_MARKOV_STAGE1_TEMPLATE,
+        compiler="hgcc",
+    )
+    _MARKOV_STAGE1_CACHE[k_dim] = rt
+    return rt
+
+_MARKOV_TAIL_TEMPLATE = """
+if (batch > 0 && k_splits > 0 && vocab > 0) {
+  dim3 grid(batch, k_splits, 1);
+  ppu_dspark_markov_fused::dspark_markov_lse_softmax_sample_d2t_kernel<{HAS_D2T}, {D2T_T}>
+      <<<grid, 256, 0, stream>>>(
+          part_max, part_sum, buf, chunk_sum, u_step,
+          reinterpret_cast<const {D2T_T}*>(d2t_map),
+          prev_out, tokens_out, row_done,
+          vocab, num_blocks, num_chunks,
+          stride_part_b, stride_buf_b, stride_chunk_b,
+          propose_step, step_idx
+      );
+}
+"""
+
+
+def _get_markov_tail_rt(has_d2t: bool, d2t_dtype: torch.dtype):
+    key = (bool(has_d2t), d2t_dtype if has_d2t else torch.int32)
+    rt = _MARKOV_TAIL_CACHE.get(key)
+    if rt is not None:
+        return rt
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
+
+    d2t_c = "int64_t" if key[1] == torch.int64 else "int32_t"
+    rt = compile_and_load(
+        name=f"rtp_dsv4_markov_tail_d{int(key[0])}_{d2t_c}_v1",
+        keys={
+            "HAS_D2T": "true" if key[0] else "false",
+            "D2T_T": d2t_c,
+        },
+        includes=_MARKOV_CUH,
+        arg_defs=(
+            ("part_max", torch.float32),
+            ("part_sum", torch.float32),
+            ("buf", torch.float32),
+            ("chunk_sum", torch.float32),
+            ("u_step", torch.float32),
+            ("d2t_map", torch.float8_e4m3fn),
+            ("prev_out", torch.int64),
+            ("tokens_out", torch.int32),
+            ("row_done", torch.int32),
+            ("batch", int),
+            ("k_splits", int),
+            ("vocab", int),
+            ("num_blocks", int),
+            ("num_chunks", int),
+            ("stride_part_b", int),
+            ("stride_buf_b", int),
+            ("stride_chunk_b", int),
+            ("propose_step", int),
+            ("step_idx", int),
+            ("stream", torch.cuda.Stream),
+        ),
+        template=_MARKOV_TAIL_TEMPLATE,
+        compiler="hgcc",
+    )
+    _MARKOV_TAIL_CACHE[key] = rt
+    return rt
 
 
 def _get_stoch_buffers(device, batch, num_blocks, num_chunks):
@@ -466,6 +594,7 @@ def _get_stoch_buffers(device, batch, num_blocks, num_chunks):
         torch.empty((batch,), device=device, dtype=torch.float32),
         torch.empty((batch,), device=device, dtype=torch.float32),
         torch.empty((batch, num_chunks), device=device, dtype=torch.float32),
+        torch.zeros((batch,), device=device, dtype=torch.int32),
     )
     if not torch.cuda.is_current_stream_capturing():
         _STOCH_SCRATCH[key] = bufs
@@ -530,15 +659,128 @@ def dspark_markov_stochastic_chain(
     num_chunks = triton.cdiv(vocab, _STOCH_CHUNK)
     block_nc = max(16, triton.next_power_of_2(num_chunks))
 
-    part_max, part_sum, row_max, row_inv_sum, chunk_sum = _get_stoch_buffers(
+    part_max, part_sum, row_max, row_inv_sum, chunk_sum, row_done = _get_stoch_buffers(
         device, batch, num_blocks, num_chunks
     )
     all_probs = torch.empty((batch, propose_step, vocab), device=device, dtype=torch.float32)
     proposal_logits = base_logits.narrow(1, 0, vocab).view(batch, propose_step, vocab)
     inv_temp = torch.reciprocal(temperature).contiguous()
     u_all = torch.rand((propose_step, batch), device=device, dtype=torch.float32)
-    step_tokens = torch.empty((propose_step, batch), device=device, dtype=torch.int64)
 
+
+    # Chain-E Part 2: Fused HGGC tail (replaces stage2 + softmax_chunk_cdf + sample_from_chunks + d2t + stack)
+    use_fused_tail = (
+        os.environ.get("DSV4_PPU_MARKOV_FUSED_TAIL", "1") != "0"
+        and num_chunks <= 256
+        and (d2t_map is None or (d2t_map.dtype in (torch.int32, torch.int64) and d2t_map.is_contiguous()))
+    )
+    tail_rt = (
+        _get_markov_tail_rt(d2t_map is not None, d2t_map.dtype if d2t_map is not None else torch.int32)
+        if use_fused_tail
+        else None
+    )
+    if tail_rt is not None:
+        prev = anchors.to(dtype=torch.int64, copy=True).reshape(batch).contiguous()
+        tokens_out = torch.empty((batch, propose_step), device=device, dtype=torch.int32)
+        k_splits_env = int(os.environ.get("DSV4_PPU_MARKOV_TAIL_SPLITS", "0"))
+        k_splits = k_splits_env if k_splits_env > 0 else 16
+        k_splits = min(k_splits, num_chunks)
+        d2t_arg = d2t_map if d2t_map is not None else tokens_out
+        stream = torch.cuda.current_stream(device)
+        use_tc02_s1 = (
+            os.environ.get("DSV4_PPU_MARKOV_TC02_STAGE1", "1") != "0"
+            and batch <= 16
+            and rank in (64, 128, 192, 256)
+            and markov_w1.data_ptr() % 16 == 0
+            and markov_w2.data_ptr() % 16 == 0
+            and (markov_w1.stride(0) * 2) % 16 == 0
+            and (markov_w2.stride(0) * 2) % 16 == 0
+            and proposal_logits.data_ptr() % 16 == 0
+            and (proposal_logits.stride(0) * 4) % 16 == 0
+            and (proposal_logits.stride(1) * 4) % 16 == 0
+            and all_probs.data_ptr() % 16 == 0
+            and (all_probs.stride(0) * 4) % 16 == 0
+            and (all_probs.stride(1) * 4) % 16 == 0
+        )
+        s1_rt = _get_markov_stage1_rt(rank) if use_tc02_s1 else None
+        s1_grid_env = int(os.environ.get("DSV4_PPU_MARKOV_S1_GRID", "273"))
+        s1_grid = min(max(1, s1_grid_env), num_blocks)
+        for step in range(propose_step):
+            prop_step = proposal_logits.select(1, step)
+            out_step = all_probs.select(1, step)
+            if s1_rt is not None:
+                s1_rt(
+                    prev,
+                    markov_w1,
+                    markov_w2,
+                    prop_step,
+                    inv_temp,
+                    out_step,
+                    part_max,
+                    part_sum,
+                    vocab,
+                    int(markov_w1.shape[0]),
+                    batch,
+                    int(markov_w1.stride(0)),
+                    int(markov_w2.stride(0)),
+                    int(prop_step.stride(0)),
+                    int(out_step.stride(0)),
+                    int(part_max.stride(0)),
+                    s1_grid,
+                    stream,
+                )
+                s1_blocks = s1_grid
+            else:
+                _dspark_markov_mm_add_div_stats_stage1[(num_blocks,)](
+                    prev,
+                    markov_w1,
+                    markov_w2,
+                    prop_step,
+                    inv_temp,
+                    out_step,
+                    part_max,
+                    part_sum,
+                    vocab,
+                    int(markov_w1.shape[0]),
+                    batch,
+                    markov_w1.stride(0),
+                    markov_w2.stride(0),
+                    prop_step.stride(0),
+                    out_step.stride(0),
+                    part_max.stride(0),
+                    M_PAD=m_pad,
+                    BLOCK_N=_BLOCK_N,
+                    BLOCK_K=_BLOCK_K,
+                    K_DIM=rank,
+                    num_warps=8,
+                    num_stages=3,
+                )
+                s1_blocks = num_blocks
+            tail_rt(
+                part_max,
+                part_sum,
+                out_step,
+                chunk_sum,
+                u_all[step],
+                d2t_arg,
+                prev,
+                tokens_out,
+                row_done,
+                batch,
+                k_splits,
+                vocab,
+                s1_blocks,
+                num_chunks,
+                int(part_max.stride(0)),
+                int(out_step.stride(0)),
+                int(chunk_sum.stride(0)),
+                int(propose_step),
+                int(step),
+                stream,
+            )
+        return tokens_out, all_probs
+
+    step_tokens = torch.empty((propose_step, batch), device=device, dtype=torch.int64)
     prev = anchors.to(torch.int64).reshape(batch).contiguous()
 
     cols = [] if d2t_map is not None else None

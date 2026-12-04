@@ -18,13 +18,19 @@ def _hash_routes(
     OUT_W,
     VALID_FLAG,
     MASK,
+    PHY_MAP,
+    LOG_CNT,
+    RANK_IDX,
     E: tl.constexpr,
     K: tl.constexpr,
     VOCAB: tl.constexpr,
     PAD: tl.constexpr,
+    out_stride,
     SCALE: tl.constexpr,
     BLOCK_E: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    HAS_PHY_MAP: tl.constexpr,
+    DUP_MAX: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     experts = tl.arange(0, BLOCK_E)
@@ -61,8 +67,23 @@ def _hash_routes(
     keep = slots < K
     if HAS_MASK:
         keep = keep & tl.load(MASK + row)
-    tl.store(OUT_I + row * PAD + slots, tl.where(keep, indices, -1))
-    tl.store(OUT_W + row * PAD + slots, tl.where(keep, weights, 0.0))
+    out_indices = indices
+    if HAS_PHY_MAP:
+        map_mask = keep & index_ok
+        safe_log = tl.where(map_mask, indices, 0)
+        cnt = tl.load(LOG_CNT + safe_log, mask=map_mask, other=1).to(tl.int64)
+        cnt = tl.maximum(cnt, 1)
+        tok_hash = (RANK_IDX + row * 23333) & 0x7FFFFFFF
+        dup_idx = tok_hash % cnt
+        phy_idx = tl.load(
+            PHY_MAP + safe_log * DUP_MAX + dup_idx,
+            mask=map_mask,
+            other=0,
+        ).to(tl.int64)
+        out_indices = tl.where(map_mask, phy_idx, indices)
+    store_mask = slots < out_stride
+    tl.store(OUT_I + row * out_stride + slots, tl.where(keep, out_indices, -1), mask=store_mask)
+    tl.store(OUT_W + row * out_stride + slots, tl.where(keep, weights, 0.0), mask=store_mask)
     row_ok = token_ok & (
         tl.sum(((slots < K) & ~index_ok).to(tl.int32), 0) == 0
     )
@@ -89,7 +110,16 @@ def is_supported(scores, input_ids, table):
 
 
 def hash_gate_with_padding(
-    scores, input_ids, table, route_scale=1.0, *, active_token_mask=None
+    scores,
+    input_ids,
+    table,
+    route_scale=1.0,
+    *,
+    active_token_mask=None,
+    out=None,
+    to_physical_map=None,
+    logical_count=None,
+    ep_rank=0,
 ):
     if not is_supported(scores, input_ids, table):
         raise ValueError(
@@ -100,8 +130,29 @@ def hash_gate_with_padding(
     m, e = scores.shape
     k = table.shape[1]
     pad = max(2, triton.next_power_of_2(k))
-    indices = torch.empty((m, pad), device=scores.device, dtype=torch.int64)
-    weights = torch.empty((m, pad), device=scores.device, dtype=torch.float32)
+    out_stride = pad
+    if out is not None:
+        out_i, out_w = out
+        if (
+            out_i.shape == (m, k)
+            and out_w.shape == (m, k)
+            and out_i.dtype == torch.int64
+            and out_w.dtype == torch.float32
+            and out_i.device == scores.device
+            and out_w.device == scores.device
+            and out_i.is_contiguous()
+            and out_w.is_contiguous()
+        ):
+            indices, weights = out_i, out_w
+            out_stride = k
+        else:
+            indices = torch.empty((m, pad), device=scores.device, dtype=torch.int64)
+            weights = torch.empty((m, pad), device=scores.device, dtype=torch.float32)
+    else:
+        indices = torch.empty((m, pad), device=scores.device, dtype=torch.int64)
+        weights = torch.empty((m, pad), device=scores.device, dtype=torch.float32)
+    has_phy = to_physical_map is not None and logical_count is not None
+    dup_max = int(to_physical_map.shape[1]) if has_phy else 1
     if m:
         # Retain PyTorch's subnormal softplus/sqrt behavior. The PPU libdevice
         # fused activation flushes some tiny intermediates and is not bit-exact.
@@ -116,13 +167,19 @@ def hash_gate_with_padding(
             weights,
             valid_flag,
             active_token_mask,
+            to_physical_map if has_phy else valid_flag,
+            logical_count if has_phy else valid_flag,
+            int(ep_rank),
             e,
             k,
             table.shape[0],
             pad,
+            out_stride,
             float(route_scale),
             triton.next_power_of_2(e),
             active_token_mask is not None,
+            has_phy,
+            dup_max,
             num_warps=4,
             enable_fp_fusion=False,
         )

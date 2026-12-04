@@ -62,6 +62,117 @@ def update_decode_metadata_in_place_ppu(
     window_size = meta.window_size
     device = meta.start_pos.device
 
+    if paged_pool_entries_per_block:
+        if paged_pool_tokens_per_block is None:
+            raise ValueError("paged_pool_tokens_per_block is required for paged pools")
+
+    # Fast native HGGC mega-fused path (2 launches vs ~37 launches) when
+    # start_pos is already on CUDA and no custom test callback overrides
+    # state-slot updates.
+    _std_state_updater = (
+        compressor_state_slot_updater is None
+        or compressor_state_slot_updater is _update_compressor_state_slot_mappings
+        or (
+            getattr(compressor_state_slot_updater, "__name__", "")
+            == "update_compressor_state_slots"
+            and getattr(compressor_state_slot_updater, "__module__", "").endswith(
+                "ppu_decode_state_slots"
+            )
+        )
+    )
+    if device.type == "cuda" and _std_state_updater:
+        from rtp_llm.models_py.modules.dsv4.fp8.decode.decode_attn_metadata import (
+            _start_pos_from_prefix_lengths,
+        )
+
+        if isinstance(attention_inputs, torch.Tensor):
+            raw_sp = attention_inputs
+        elif _start_pos_from_prefix_lengths(attention_inputs, q_len):
+            raw_sp = attention_inputs.prefix_lengths
+        else:
+            raw_sp = attention_inputs.sequence_lengths
+
+        if isinstance(raw_sp, torch.Tensor) and raw_sp.is_cuda:
+            if forbid_realloc:
+                _snap = {
+                    "start_pos": meta.start_pos.data_ptr(),
+                    "position_ids": meta.position_ids.data_ptr(),
+                    "slot_swa": meta.slot_mapping_swa.data_ptr(),
+                    "topk_window": meta.topk_window_idxs.data_ptr(),
+                    "topk_buffer_compressed": meta.topk_buffer_compressed.data_ptr(),
+                }
+                if meta.position_ids_long is not None:
+                    _snap["position_ids_long"] = meta.position_ids_long.data_ptr()
+                if meta.decode_seq_start_per_req is not None:
+                    _snap["decode_seq_start_per_req"] = meta.decode_seq_start_per_req.data_ptr()
+                for r, t in meta.slot_mapping_compressed.items():
+                    _snap[f"slot_compressed[{r}]"] = t.data_ptr()
+                for r, t in meta.compressed_lens.items():
+                    _snap[f"compressed_lens[{r}]"] = t.data_ptr()
+                for r, t in meta.compressed_lens_per_token.items():
+                    _snap[f"compressed_lens_per_token[{r}]"] = t.data_ptr()
+                for r, t in meta.topk_total_by_ratio.items():
+                    _snap[f"topk_total_by_ratio[{r}]"] = t.data_ptr()
+                for at, t in meta.compressor_state_slot_mappings.items():
+                    _snap[f"compressor_state_slot_mappings[{at}]"] = t.data_ptr()
+                if meta.swa_global_slots is not None:
+                    _snap["swa_global_slots"] = meta.swa_global_slots.data_ptr()
+                if meta.hca_cmp_global_slots is not None:
+                    _snap["hca_cmp_global_slots"] = meta.hca_cmp_global_slots.data_ptr()
+                if meta.swa_topk_length is not None:
+                    _snap["swa_topk_length"] = meta.swa_topk_length.data_ptr()
+                for r, t in meta.compressed_topk_length_by_ratio.items():
+                    _snap[f"compressed_topk_length_by_ratio[{r}]"] = t.data_ptr()
+
+            from rtp_llm.models_py.kernels.ppu.jit.ppu_dspark_meta_fused import (
+                try_update_decode_metadata_mega_ppu,
+            )
+
+            if try_update_decode_metadata_mega_ppu(
+                meta,
+                raw_sp,
+                paged_block_tables=paged_block_tables,
+                paged_pool_entries_per_block=paged_pool_entries_per_block,
+                paged_pool_tokens_per_block=paged_pool_tokens_per_block,
+                capture_full_width_lengths=capture_full_width_lengths,
+            ):
+                if forbid_realloc:
+                    _cur = {
+                        "start_pos": meta.start_pos.data_ptr(),
+                        "position_ids": meta.position_ids.data_ptr(),
+                        "slot_swa": meta.slot_mapping_swa.data_ptr(),
+                        "topk_window": meta.topk_window_idxs.data_ptr(),
+                        "topk_buffer_compressed": meta.topk_buffer_compressed.data_ptr(),
+                    }
+                    if meta.position_ids_long is not None:
+                        _cur["position_ids_long"] = meta.position_ids_long.data_ptr()
+                    if meta.decode_seq_start_per_req is not None:
+                        _cur["decode_seq_start_per_req"] = meta.decode_seq_start_per_req.data_ptr()
+                    for r, t in meta.slot_mapping_compressed.items():
+                        _cur[f"slot_compressed[{r}]"] = t.data_ptr()
+                    for r, t in meta.compressed_lens.items():
+                        _cur[f"compressed_lens[{r}]"] = t.data_ptr()
+                    for r, t in meta.compressed_lens_per_token.items():
+                        _cur[f"compressed_lens_per_token[{r}]"] = t.data_ptr()
+                    for r, t in meta.topk_total_by_ratio.items():
+                        _cur[f"topk_total_by_ratio[{r}]"] = t.data_ptr()
+                    for at, t in meta.compressor_state_slot_mappings.items():
+                        _cur[f"compressor_state_slot_mappings[{at}]"] = t.data_ptr()
+                    if meta.swa_global_slots is not None:
+                        _cur["swa_global_slots"] = meta.swa_global_slots.data_ptr()
+                    if meta.hca_cmp_global_slots is not None:
+                        _cur["hca_cmp_global_slots"] = meta.hca_cmp_global_slots.data_ptr()
+                    if meta.swa_topk_length is not None:
+                        _cur["swa_topk_length"] = meta.swa_topk_length.data_ptr()
+                    for r, t in meta.compressed_topk_length_by_ratio.items():
+                        _cur[f"compressed_topk_length_by_ratio[{r}]"] = t.data_ptr()
+                    for k, p_before in _snap.items():
+                        assert _cur[k] == p_before, (
+                            f"update_decode_metadata_in_place_fp8(forbid_realloc=True) "
+                            f"reallocated buffer '{k}': before={hex(p_before)} after={hex(_cur[k])}"
+                        )
+                return
+
     start_pos = _build_start_pos_from_attention_inputs(
         attention_inputs,
         device,
@@ -71,9 +182,6 @@ def update_decode_metadata_in_place_ppu(
     bs = int(start_pos.shape[0])
     position_ids_2d = _build_position_ids_2d(start_pos, q_len, device)
     position_ids_flat = position_ids_2d.reshape(-1).contiguous()
-    if paged_pool_entries_per_block:
-        if paged_pool_tokens_per_block is None:
-            raise ValueError("paged_pool_tokens_per_block is required for paged pools")
 
     # snapshot pointers for the realloc-forbidden mode
     if forbid_realloc:

@@ -61,7 +61,7 @@ __device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float 
 //   - Odd CTA (!is_sink): computes pre_mix, reads residual[t, 0..3, 4096] once
 //     into BF16 registers, runs RMSNorm, writes BF16 layer_in, and quantizes
 //     per-128-channel E4M3 payload + FP32 scale in registers.
-template <int WARPS, bool COL_SCALES, bool UE8M0, bool INTERLEAVE>
+template <int WARPS, bool COL_SCALES, bool UE8M0, bool INTERLEAVE, bool EMIT_ROW_FP8 = false>
 __global__ void splitcta_pre_norm_quant_ieee(
     const float* __restrict__ partials,          // [num_splits, M, 24]
     const float* __restrict__ squares,           // [num_splits, M]
@@ -79,7 +79,9 @@ __global__ void splitcta_pre_norm_quant_ieee(
     int sinkhorn_iters,
     float rms_eps,
     float hc_eps,
-    float norm_eps
+    float norm_eps,
+    uint8_t* __restrict__ row_qout = nullptr,    // [M, 4096] E4M3 (used iff EMIT_ROW_FP8)
+    float* __restrict__ row_qscale = nullptr     // [M] FP32 (used iff EMIT_ROW_FP8)
 ) {
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
@@ -165,6 +167,7 @@ __global__ void splitcta_pre_norm_quant_ieee(
 
     __shared__ float s_pre[4];
     __shared__ float s_wsum[WARPS];
+    __shared__ float s_rmax[WARPS];
     const bool active_pre = tid < 5 * 16;
     const int out_idx = tid >> 4;
     const int sub = tid & 15;
@@ -246,6 +249,7 @@ __global__ void splitcta_pre_norm_quant_ieee(
         tot += s_wsum[w];
     }
     const float inv_norm_rms = rsqrtf(tot / 4096.0f + norm_eps);
+    float row_lmax = 0.0f;
 
 #pragma unroll
     for (int gi = 0; gi < GROUPS_PER_WARP; ++gi) {
@@ -264,12 +268,18 @@ __global__ void splitcta_pre_norm_quant_ieee(
             const __nv_bfloat162 nb = __floats2bfloat162_rn(
                 yf.x * inv_norm_rms * wf.x, yf.y * inv_norm_rms * wf.y);
             lb[j] = nb;
+            if constexpr (EMIT_ROW_FP8) {
+                y_reg[gi][j] = nb;
+            }
             const float2 nf = __bfloat1622float2(nb);
             vals[j * 2] = nf.x;
             vals[j * 2 + 1] = nf.y;
             lmax = fmaxf(lmax, fmaxf(fabsf(nf.x), fabsf(nf.y)));
         }
         *reinterpret_cast<uint2*>(layer_in + (int64_t)t * 4096 + c0) = lay_v;
+        if constexpr (EMIT_ROW_FP8) {
+            row_lmax = fmaxf(row_lmax, lmax);
+        }
 
         const float gmax = fmaxf(warp_reduce_max(lmax), 1e-4f);
         float gscale = __fmul_rn(gmax, 1.0f / 448.0f);
@@ -294,6 +304,39 @@ __global__ void splitcta_pre_norm_quant_ieee(
             fminf(fmaxf(vals[2] * inv_s, -448.0f), 448.0f),
             fminf(fmaxf(vals[3] * inv_s, -448.0f), 448.0f));
         *reinterpret_cast<uint32_t*>(qout + (int64_t)t * 4096 + c0) = q4;
+    }
+
+    if constexpr (EMIT_ROW_FP8) {
+        // Dual-quant epilogue: emit per-token E4M3 + FP32 scale directly into
+        // gc-moe symmetric workspace from live normalized BF16 registers (0 HBM reads).
+        const float wmax = warp_reduce_max(row_lmax);
+        if (lane == 0) {
+            s_rmax[warp] = wmax;
+        }
+        __syncthreads();
+        float rmax = 1.0e-10f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            rmax = fmaxf(rmax, s_rmax[w]);
+        }
+        const float rscale = __fmul_rn(rmax, 1.0f / 448.0f);
+        const float inv_rs = __fmul_rn(448.0f, __frcp_rn(rmax));
+        if (tid == 0) {
+            row_qscale[t] = rscale;
+        }
+#pragma unroll
+        for (int gi = 0; gi < GROUPS_PER_WARP; ++gi) {
+            const int g = warp * GROUPS_PER_WARP + gi;
+            const int c0 = g * 128 + lane * 4;
+            const float2 f0 = __bfloat1622float2(y_reg[gi][0]);
+            const float2 f1 = __bfloat1622float2(y_reg[gi][1]);
+            const uint32_t rq4 = pack_fp8x4(
+                fminf(fmaxf(f0.x * inv_rs, -448.0f), 448.0f),
+                fminf(fmaxf(f0.y * inv_rs, -448.0f), 448.0f),
+                fminf(fmaxf(f1.x * inv_rs, -448.0f), 448.0f),
+                fminf(fmaxf(f1.y * inv_rs, -448.0f), 448.0f));
+            *reinterpret_cast<uint32_t*>(row_qout + (int64_t)t * 4096 + c0) = rq4;
+        }
     }
 }
 
@@ -392,6 +435,132 @@ __global__ void fast_hc_post_sum_uint4(
     *reinterpret_cast<uint4*>(obase + 1 * 4096) = o1v;
     *reinterpret_cast<uint4*>(obase + 2 * 4096) = o2v;
     *reinterpret_cast<uint4*>(obase + 3 * 4096) = o3v;
+}
+
+}  // namespace ppu_mhc_cuda
+
+// ---------------------------------------------------------------------------
+// Chain-I (cand_002): 39-CU Persistent Fused HC Head Reduce + Optional Final RMSNorm
+// Silicon-verified 7.53x (bs=8) / 8.33x (bs=16), cos=0.9999962, 0 stack/spills.
+// ---------------------------------------------------------------------------
+namespace ppu_mhc_cuda {
+
+template <bool APPLY_NORM>
+__global__ __launch_bounds__(256, 8)
+void fused_hc_head_rmsnorm_bf16(
+    const float* __restrict__ mixes_pad,     // [M, n_stride] (first 4 cols valid)
+    const float* __restrict__ sqr_sum,       // [M]
+    const float* __restrict__ scale4,        // [4]
+    const float* __restrict__ base4,         // [4]
+    const __nv_bfloat16* __restrict__ x,     // [M, 4, 4096]
+    const __nv_bfloat16* __restrict__ norm_w,// [4096] (used iff APPLY_NORM)
+    __nv_bfloat16* __restrict__ out,         // [M, 4096]
+    int M,
+    int n_stride,
+    float rms_eps,
+    float hc_eps,
+    float norm_eps
+) {
+    constexpr int WARPS = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_wsum[WARPS];
+
+    const float sc0 = scale4[0], sc1 = scale4[1], sc2 = scale4[2], sc3 = scale4[3];
+    const float b0_val = base4[0], b1_val = base4[1], b2_val = base4[2], b3_val = base4[3];
+
+    for (int t = blockIdx.x; t < M; t += gridDim.x) {
+        const float inv_rms = rsqrtf(sqr_sum[t] / 16384.0f + rms_eps);
+        const float* mrow = mixes_pad + (int64_t)t * n_stride;
+        const float p0 = 1.0f / (1.0f + expf(-(mrow[0] * inv_rms * sc0 + b0_val))) + hc_eps;
+        const float p1 = 1.0f / (1.0f + expf(-(mrow[1] * inv_rms * sc1 + b1_val))) + hc_eps;
+        const float p2 = 1.0f / (1.0f + expf(-(mrow[2] * inv_rms * sc2 + b2_val))) + hc_eps;
+        const float p3 = 1.0f / (1.0f + expf(-(mrow[3] * inv_rms * sc3 + b3_val))) + hc_eps;
+
+        const __nv_bfloat16* xbase = x + (int64_t)t * 16384;
+
+        if constexpr (!APPLY_NORM) {
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const int col = (warp * 2 + gi) * 256 + lane * 8;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(xbase + 0 * 4096 + col);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(xbase + 1 * 4096 + col);
+                const uint4 v2 = *reinterpret_cast<const uint4*>(xbase + 2 * 4096 + col);
+                const uint4 v3 = *reinterpret_cast<const uint4*>(xbase + 3 * 4096 + col);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+                const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
+                const __nv_bfloat162* xb3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
+                uint4 ov;
+                __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f0 = __bfloat1622float2(xb0[j]);
+                    const float2 f1 = __bfloat1622float2(xb1[j]);
+                    const float2 f2 = __bfloat1622float2(xb2[j]);
+                    const float2 f3 = __bfloat1622float2(xb3[j]);
+                    ob[j] = __floats2bfloat162_rn(
+                        fmaf(p3, f3.x, fmaf(p2, f2.x, fmaf(p1, f1.x, p0 * f0.x))),
+                        fmaf(p3, f3.y, fmaf(p2, f2.y, fmaf(p1, f1.y, p0 * f0.y))));
+                }
+                *reinterpret_cast<uint4*>(out + (int64_t)t * 4096 + col) = ov;
+            }
+        } else {
+            __nv_bfloat162 y_reg[2][4];
+            float sumsq = 0.0f;
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const int col = (warp * 2 + gi) * 256 + lane * 8;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(xbase + 0 * 4096 + col);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(xbase + 1 * 4096 + col);
+                const uint4 v2 = *reinterpret_cast<const uint4*>(xbase + 2 * 4096 + col);
+                const uint4 v3 = *reinterpret_cast<const uint4*>(xbase + 3 * 4096 + col);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+                const __nv_bfloat162* xb2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
+                const __nv_bfloat162* xb3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f0 = __bfloat1622float2(xb0[j]);
+                    const float2 f1 = __bfloat1622float2(xb1[j]);
+                    const float2 f2 = __bfloat1622float2(xb2[j]);
+                    const float2 f3 = __bfloat1622float2(xb3[j]);
+                    const __nv_bfloat162 r = __floats2bfloat162_rn(
+                        fmaf(p3, f3.x, fmaf(p2, f2.x, fmaf(p1, f1.x, p0 * f0.x))),
+                        fmaf(p3, f3.y, fmaf(p2, f2.y, fmaf(p1, f1.y, p0 * f0.y))));
+                    y_reg[gi][j] = r;
+                    const float2 rf = __bfloat1622float2(r);
+                    sumsq = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sumsq));
+                }
+            }
+            sumsq = warp_reduce_sum(sumsq);
+            if (lane == 0) s_wsum[warp] = sumsq;
+            __syncthreads();
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) tot += s_wsum[w];
+            const float inv_n = rsqrtf(tot / 4096.0f + norm_eps);
+            __syncthreads();
+
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const int col = (warp * 2 + gi) * 256 + lane * 8;
+                const uint4 wv = *reinterpret_cast<const uint4*>(norm_w + col);
+                const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                uint4 ov;
+                __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 yf = __bfloat1622float2(y_reg[gi][j]);
+                    const float2 wf = __bfloat1622float2(wb[j]);
+                    ob[j] = __floats2bfloat162_rn(yf.x * inv_n * wf.x, yf.y * inv_n * wf.y);
+                }
+                *reinterpret_cast<uint4*>(out + (int64_t)t * 4096 + col) = ov;
+            }
+        }
+    }
 }
 
 }  // namespace ppu_mhc_cuda

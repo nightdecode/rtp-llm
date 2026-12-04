@@ -174,7 +174,23 @@ class PpuWoAFp8Linear(nn.Module):
         if payload.shape[1]:
             import deep_gemm
 
-            if getattr(deep_gemm, "_C", None) is not None:
+            cfg = self._decode_config(payload.shape[1])
+            c_ext = getattr(deep_gemm, "_C", None)
+            c_bmm = getattr(c_ext, "fp8_bmm", None) if c_ext is not None else None
+            if c_bmm is not None:
+                c_bmm(
+                    payload,
+                    scales,
+                    self.weight,
+                    self.weight_scale,
+                    out.permute(1, 0, 2),
+                    None,
+                    (1, 128, 128),
+                    "nk",
+                    cfg,
+                    "bhr,hdr->bhd",
+                )
+            elif c_ext is not None:
                 self._einsum(
                     "bhr,hdr->bhd",
                     (payload.permute(1, 0, 2), scales.permute(1, 0, 2)),
@@ -191,7 +207,7 @@ class PpuWoAFp8Linear(nn.Module):
                     self.weight,
                     self.weight_scale,
                     out,
-                    configs=self._decode_config(payload.shape[1]),
+                    configs=cfg,
                 )
         return out
 

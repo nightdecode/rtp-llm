@@ -272,6 +272,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
     # DSparkProposerMixin hooks
     # ------------------------------------------------------------------
 
+    _dspark_allow_fused_commit_meta = True
+
     def combine_hidden_states(self, features: torch.Tensor) -> torch.Tensor:
         assert self.main_norm is not None and self.main_proj is not None
         return self.main_norm(self.main_proj(features))
@@ -468,6 +470,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         gathered_req_ids: Optional[torch.Tensor] = None,
         gathered_positions: Optional[torch.Tensor] = None,
         cp_ctx: Any = None,
+        commit_cache: Optional[dict] = None,
     ) -> None:
         """Insert committed target features through one layer's own
         wkv/kv_norm/RoPE pipeline. Rows superseded by newer SWA ring
@@ -485,10 +488,24 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             entries_per_block,
             pool,
         ):
-            safe_context_pos = context_positions.to(torch.long).clamp_min(0)
-            context_freqs = attn.freqs_cis.index_select(
-                0, safe_context_pos
-            ).contiguous()
+            context_freqs = None
+            if commit_cache is not None:
+                freqs_key = id(attn.freqs_cis)
+                context_freqs = commit_cache["freqs"].get(freqs_key)
+                if context_freqs is None:
+                    safe_context_pos = commit_cache.get("safe_pos")
+                    if safe_context_pos is None:
+                        safe_context_pos = context_positions.to(torch.long).clamp_min(0)
+                        commit_cache["safe_pos"] = safe_context_pos
+                    context_freqs = attn.freqs_cis.index_select(
+                        0, safe_context_pos
+                    ).contiguous()
+                    commit_cache["freqs"][freqs_key] = context_freqs
+            else:
+                safe_context_pos = context_positions.to(torch.long).clamp_min(0)
+                context_freqs = attn.freqs_cis.index_select(
+                    0, safe_context_pos
+                ).contiguous()
             context_kv = fused_rmsnorm_rope(
                 attn._lin(attn.wkv, main_x).contiguous(),
                 attn.kv_norm,
@@ -506,18 +523,41 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 context_req_ids = gathered_req_ids
                 context_positions = gathered_positions
             context_rows = int(context_positions.numel())
-            context_slots = compute_swa_slot_mapping_from_positions(
-                block_table=block_table[:batch_size]
-                .to(device=main_x.device, dtype=torch.int32)
-                .contiguous(),
-                req_id_per_token=context_req_ids,
-                positions=context_positions,
-                seq_lens=committed_ends,
-                num_tokens=context_rows,
-                pool_entries_per_block=entries_per_block,
-                tokens_per_block_for_block_table=tokens_per_block,
-                ring_entries=entries_per_block,
-            )
+            slot_key = (entries_per_block, tokens_per_block, gathered_positions is not None)
+            context_slots = commit_cache["slots"].get(slot_key) if commit_cache is not None else None
+            if context_slots is None:
+                if block_table.device == main_x.device:
+                    try:
+                        from rtp_llm.models_py.kernels.ppu.jit.ppu_dspark_meta_fused import (
+                            try_fused_dspark_commit_swa_slots,
+                        )
+
+                        context_slots = try_fused_dspark_commit_swa_slots(
+                            block_table[:batch_size],
+                            context_req_ids,
+                            context_positions,
+                            committed_ends,
+                            entries_per_block,
+                            tokens_per_block,
+                            entries_per_block,
+                        )
+                    except Exception:
+                        context_slots = None
+                if context_slots is None:
+                    context_slots = compute_swa_slot_mapping_from_positions(
+                        block_table=block_table[:batch_size]
+                        .to(device=main_x.device, dtype=torch.int32)
+                        .contiguous(),
+                        req_id_per_token=context_req_ids,
+                        positions=context_positions,
+                        seq_lens=committed_ends,
+                        num_tokens=context_rows,
+                        pool_entries_per_block=entries_per_block,
+                        tokens_per_block_for_block_table=tokens_per_block,
+                        ring_entries=entries_per_block,
+                    )
+                if commit_cache is not None:
+                    commit_cache["slots"][slot_key] = context_slots
             if attn._swa_cp_byte_sliced():
                 # Sharded prefill: same full-domain slots, but each rank owns
                 # only its byte slice of every block — route through the
@@ -652,6 +692,11 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             gathered_positions = all_gather(
                 context_positions.contiguous(), group=Group.TP
             )
+        commit_cache = {
+            "safe_pos": getattr(self, "_dspark_cached_safe_pos", None),
+            "freqs": {},
+            "slots": {},
+        }
         layer_forward_range = _profiler.make_layer_forward_range()
         for layer_idx in range(len(self.v4.layers)):
             with layer_forward_range(layer_idx):
@@ -667,6 +712,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     gathered_req_ids=gathered_req_ids,
                     gathered_positions=gathered_positions,
                     cp_ctx=commit_ctx,
+                    commit_cache=commit_cache,
                 )
                 # PD-separated prefill publishes each committed draft-layer
                 # cache from the commit call: the published range is exactly
@@ -721,17 +767,38 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             qkv = self._dspark_compute_qkv(attn, x, query_positions.reshape(-1))
             cache_key = (entries_per_block, tokens_per_block)
             cached = slot_cache.get(cache_key) if slot_cache is not None else None
+            fused_slots_and_idx = None
             if cached is None:
-                query_req_ids = torch.arange(
-                    batch_size, device=x.device, dtype=torch.long
-                ).repeat_interleave(gamma)
-                query_slots = self._global_pool_slots(
-                    block_table,
-                    query_req_ids,
-                    query_positions.reshape(-1),
-                    entries_per_block,
-                    tokens_per_block,
+                from rtp_llm.models_py.kernels.ppu.jit.ppu_dspark_meta_fused import (
+                    try_dspark_draft_swa_slots_and_indices,
                 )
+
+                fused_slots_and_idx = try_dspark_draft_swa_slots_and_indices(
+                    prefix_lengths,
+                    active_requests,
+                    query_positions,
+                    block_table,
+                    gamma=gamma,
+                    window=int(self._v4_args.window_size),
+                    entries_per_block=entries_per_block,
+                    tokens_per_block=tokens_per_block,
+                )
+                if fused_slots_and_idx is not None:
+                    query_slots, global_indices, topk_length = fused_slots_and_idx
+                    topk = int(global_indices.shape[-1])
+                    if slot_cache is not None:
+                        slot_cache[cache_key] = (query_slots, global_indices, topk_length)
+                else:
+                    query_req_ids = torch.arange(
+                        batch_size, device=x.device, dtype=torch.long
+                    ).repeat_interleave(gamma)
+                    query_slots = self._global_pool_slots(
+                        block_table,
+                        query_req_ids,
+                        query_positions.reshape(-1),
+                        entries_per_block,
+                        tokens_per_block,
+                    )
             else:
                 query_slots = cached[0]
             decode_write_swa_fp8(
@@ -743,7 +810,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 head_dim=int(attn.head_dim),
             )
 
-            if cached is None:
+            if cached is None and fused_slots_and_idx is None:
                 global_indices, topk_length = self._build_noncausal_indices(
                     prefix_lengths,
                     active_requests,
@@ -755,7 +822,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 global_indices = global_indices.view(batch_size, gamma, topk).contiguous()
                 if slot_cache is not None:
                     slot_cache[cache_key] = (query_slots, global_indices, topk_length)
-            else:
+            elif cached is not None:
                 _, global_indices, topk_length = cached
                 topk = int(global_indices.shape[-1])
 
@@ -908,6 +975,12 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         batch_size, gamma = int(hidden.shape[0]), int(hidden.shape[1])
         dim = int(self._v4_args.dim)
 
+        head_hc = getattr(self.v4, "head_hc", None)
+        head_norm = getattr(head_hc, "head_norm", None)
+        if callable(head_norm) and getattr(self.v4, "tp_size", 1) == 1:
+            fused = head_norm(hidden, self.v4.norm)
+            if fused is not None:
+                return fused.reshape(batch_size * gamma, dim)
         head_hidden = self.v4._hc_head_reduce(hidden).reshape(batch_size * gamma, dim)
         return self.v4.norm(head_hidden)
 

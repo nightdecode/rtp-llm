@@ -8,6 +8,7 @@ import torch
 _CUH_INCLUDE = ('"' + str(Path(__file__).with_name("ppu_mhc_cuda.cuh")) + '"',)
 _POST_SUM_CACHE = {}
 _PRE_NORM_QUANT_CACHE = {}
+_HC_HEAD_RMSNORM_CACHE = {}
 _M890P_DEVICE_CACHE = {}
 
 _POST_SUM_TEMPLATE = """
@@ -20,10 +21,13 @@ ppu_mhc_cuda::fast_hc_post_sum_uint4<FUSE_SUM><<<dim3(m, 8, 1), 64, 0, stream>>>
 _PRE_NORM_QUANT_TEMPLATE = """
 constexpr bool COL_SCALES = {COL_SCALES};
 constexpr bool UE8M0 = {UE8M0};
-ppu_mhc_cuda::splitcta_pre_norm_quant_ieee<8, COL_SCALES, UE8M0, true><<<2 * m, 256, 0, stream>>>(
+constexpr bool EMIT_ROW_FP8 = {EMIT_ROW_FP8};
+ppu_mhc_cuda::splitcta_pre_norm_quant_ieee<8, COL_SCALES, UE8M0, true, EMIT_ROW_FP8><<<2 * m, 256, 0, stream>>>(
     partials, squares, mhc_scale, mhc_base, residual, norm_w,
     post_mix, comb_mix, layer_in, reinterpret_cast<uint8_t*>(qout), qscale,
-    m, num_splits, sinkhorn_iters, rms_eps, hc_eps, norm_eps
+    m, num_splits, sinkhorn_iters, rms_eps, hc_eps, norm_eps,
+    EMIT_ROW_FP8 ? row_qout : nullptr,
+    EMIT_ROW_FP8 ? row_qscale : nullptr
 );
 """
 
@@ -137,6 +141,8 @@ def try_cuda_pre_norm_quant(
     norm_eps: float,
     column_scales: bool,
     scale_ue8m0: bool,
+    row_qout: torch.Tensor | None = None,
+    row_qscale: torch.Tensor | None = None,
 ) -> bool:
     """Launch Split-CTA IEEE expf mHC pre-norm-quant on M890P decode; return False to fall back."""
     if not mhc_splitcta_enabled():
@@ -186,7 +192,27 @@ def try_cuda_pre_norm_quant(
     ):
         return False
 
-    key = (bool(column_scales), bool(scale_ue8m0))
+    emit_row = row_qout is not None and row_qscale is not None
+    if emit_row:
+        if (
+            row_qout.device != residual.device
+            or row_qscale.device != residual.device
+            or not row_qout.is_contiguous()
+            or not row_qscale.is_contiguous()
+            or row_qout.numel() != rows * 4096
+            or row_qscale.numel() != rows
+            or row_qout.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or row_qscale.dtype != torch.float32
+            or row_qout.data_ptr() % 4 != 0
+        ):
+            return False
+        row_qout_u8 = row_qout.view(torch.uint8).view(rows, 4096)
+        row_qscale_1d = row_qscale.view(rows)
+    else:
+        row_qout_u8 = payload.view(torch.uint8)
+        row_qscale_1d = post
+
+    key = (bool(column_scales), bool(scale_ue8m0), bool(emit_row))
     runtime = _PRE_NORM_QUANT_CACHE.get(key)
     stream = torch.cuda.current_stream(residual.device)
     args = (
@@ -201,6 +227,8 @@ def try_cuda_pre_norm_quant(
         y,
         payload,
         scales,
+        row_qout_u8,
+        row_qscale_1d,
         rows,
         num_splits,
         int(sinkhorn_iters),
@@ -215,10 +243,11 @@ def try_cuda_pre_norm_quant(
         from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
 
         runtime = compile_and_load(
-            name="rtp_dsv4_hc_pre_norm_quant_splitcta_v1",
+            name="rtp_dsv4_hc_pre_norm_quant_splitcta_v3",
             keys={
                 "COL_SCALES": "true" if key[0] else "false",
                 "UE8M0": "true" if key[1] else "false",
+                "EMIT_ROW_FP8": "true" if key[2] else "false",
             },
             includes=_CUH_INCLUDE,
             arg_defs=(
@@ -233,6 +262,8 @@ def try_cuda_pre_norm_quant(
                 ("layer_in", torch.bfloat16),
                 ("qout", torch.float8_e4m3fn),
                 ("qscale", torch.float32),
+                ("row_qout", torch.uint8),
+                ("row_qscale", torch.float32),
                 ("m", int),
                 ("num_splits", int),
                 ("sinkhorn_iters", int),
@@ -246,4 +277,116 @@ def try_cuda_pre_norm_quant(
         )
         _PRE_NORM_QUANT_CACHE[key] = runtime
     runtime(*args)
+    return True
+
+_HC_HEAD_RMSNORM_TEMPLATE = """
+constexpr bool APPLY_NORM = {APPLY_NORM};
+const int grid = (m <= 39) ? m : ((m < 78) ? 39 : 78);
+if (grid > 0) {
+    ppu_mhc_cuda::fused_hc_head_rmsnorm_bf16<APPLY_NORM><<<grid, 256, 0, stream>>>(
+        mixes_pad, sqr_sum, scale4, base4, x, norm_w, out,
+        m, n_stride, rms_eps, hc_eps, norm_eps
+    );
+}
+"""
+
+
+def try_cuda_hc_head_rmsnorm(
+    mixes_pad: torch.Tensor,
+    sqr_sum: torch.Tensor,
+    scale4: torch.Tensor,
+    base4: torch.Tensor,
+    x: torch.Tensor,
+    norm_w: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    rms_eps: float,
+    hc_eps: float,
+    norm_eps: float,
+    apply_norm: bool,
+) -> bool:
+    """Launch persistent 39-CU fused HC head reduce (+ optional final RMSNorm)."""
+    if not x.is_cuda or not _is_m890p_device(x.device):
+        return False
+    rows = x.numel() // 16384
+    if not (0 < rows <= 512):
+        return False
+    if (
+        mixes_pad.ndim != 2
+        or mixes_pad.shape[0] != rows
+        or mixes_pad.shape[1] < 4
+        or mixes_pad.dtype != torch.float32
+        or not mixes_pad.is_contiguous()
+        or sqr_sum.shape != (rows,)
+        or sqr_sum.dtype != torch.float32
+        or not sqr_sum.is_contiguous()
+        or scale4.shape != (4,)
+        or scale4.dtype != torch.float32
+        or not scale4.is_contiguous()
+        or base4.shape != (4,)
+        or base4.dtype != torch.float32
+        or not base4.is_contiguous()
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or x.data_ptr() % 16 != 0
+        or out.data_ptr() % 16 != 0
+    ):
+        return False
+    if apply_norm and (
+        norm_w is None
+        or norm_w.shape != (4096,)
+        or norm_w.dtype != torch.bfloat16
+        or not norm_w.is_contiguous()
+        or norm_w.device != x.device
+        or norm_w.data_ptr() % 16 != 0
+    ):
+        return False
+    key = bool(apply_norm)
+    runtime = _HC_HEAD_RMSNORM_CACHE.get(key)
+    if runtime is None:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
+
+        runtime = compile_and_load(
+            name=f"rtp_dsv4_hc_head_rmsnorm_n{int(key)}_v1",
+            keys={"APPLY_NORM": "true" if key else "false"},
+            includes=_CUH_INCLUDE,
+            arg_defs=(
+                ("mixes_pad", torch.float32),
+                ("sqr_sum", torch.float32),
+                ("scale4", torch.float32),
+                ("base4", torch.float32),
+                ("x", torch.bfloat16),
+                ("norm_w", torch.bfloat16),
+                ("out", torch.bfloat16),
+                ("m", int),
+                ("n_stride", int),
+                ("rms_eps", float),
+                ("hc_eps", float),
+                ("norm_eps", float),
+                ("stream", torch.cuda.Stream),
+            ),
+            template=_HC_HEAD_RMSNORM_TEMPLATE,
+            compiler="hgcc",
+        )
+        _HC_HEAD_RMSNORM_CACHE[key] = runtime
+    stream = torch.cuda.current_stream(x.device)
+    runtime(
+        mixes_pad,
+        sqr_sum,
+        scale4,
+        base4,
+        x,
+        norm_w if apply_norm else out,
+        out,
+        rows,
+        int(mixes_pad.shape[1]),
+        float(rms_eps),
+        float(hc_eps),
+        float(norm_eps),
+        stream,
+    )
     return True

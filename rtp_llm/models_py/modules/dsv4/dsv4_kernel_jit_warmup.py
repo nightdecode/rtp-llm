@@ -2759,6 +2759,18 @@ def _launch_dummy_ppu_mhc_tilelang(
                 residual, dummy_norm, scale_ue8m0=False
             )
             del pre_q_out
+            if dim == 4096:
+                _rq = torch.empty((2, dim), dtype=torch.uint8, device=device)
+                _rs = torch.empty((2,), dtype=torch.float32, device=device)
+                pre_q_row = module.pre_norm_quantized(
+                    residual,
+                    dummy_norm,
+                    scale_ue8m0=False,
+                    row_qout=_rq,
+                    row_qscale=_rs,
+                    return_row_packed=True,
+                )
+                del pre_q_row, _rq, _rs
         del dummy_norm, y_norm, post_norm, comb_norm
     post_out = module.post(y, residual, post, comb)
     if getattr(module, "_fuse_moe_sum", False) and hasattr(module, "post_moe_sum"):

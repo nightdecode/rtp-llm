@@ -23,6 +23,7 @@ cc_library(
         "flashinfer/vec_dtypes.cuh",
     ],
     deps = [
+        ":ppu_fused_sampling",
         ":split_softmax",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cudart",
@@ -78,4 +79,31 @@ cc_library(
         "@local_config_cuda//cuda:cudart",
     ] + torch_deps(),
     copts = copts(),
+)
+
+# Dedicated TU for PPU fused full-vocab sampling so PPU SIMT-branch & occupancy
+# LLVM passes apply exclusively to this kernel (76 VRegs, 0 spills, 3 CTA/CU = 117 CTAs).
+cc_library(
+    name = "ppu_fused_sampling",
+    srcs = ["ppu_fused_full_vocab_sampling.cu"],
+    hdrs = [
+        "ppu_fused_full_vocab_sampling.cuh",
+        "sampling.h",
+    ],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts() + select({
+        "//:using_ppu": [
+            "-mllvm",
+            "-ppu-simt-branch=false",
+            "-mllvm",
+            "-ppu-cg-to-kp1=true",
+            "-mllvm",
+            "-ppu-fix-uninit=true",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
 )

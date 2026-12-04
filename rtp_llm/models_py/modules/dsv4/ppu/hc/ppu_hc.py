@@ -292,7 +292,16 @@ class PpuHCUnit(TileLangHCUnit):
             and norm.variance_epsilon > 0
         )
 
-    def pre_norm_quantized(self, x, norm, *, scale_ue8m0=False):
+    def pre_norm_quantized(
+        self,
+        x,
+        norm,
+        *,
+        scale_ue8m0=False,
+        row_qout=None,
+        row_qscale=None,
+        return_row_packed=False,
+    ):
         if not self.can_fuse_pre_quant(x, norm):
             return None
         from rtp_llm.models_py.kernels.ppu.hc.ppu_hc_pre_quant import (
@@ -317,4 +326,7 @@ class PpuHCUnit(TileLangHCUnit):
                 norm.variance_epsilon,
                 scale_ue8m0=scale_ue8m0,
                 use_splitcta=self._decode_mhc_splitcta,
+                row_qout=row_qout,
+                row_qscale=row_qscale,
+                return_row_packed=return_row_packed,
             )

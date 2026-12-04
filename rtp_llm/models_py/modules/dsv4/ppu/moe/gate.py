@@ -175,6 +175,9 @@ class PpuGate(Gate):
             **kwargs,
         )
         self._fuse_padding = getattr(platform_provider, "_decode_fusions", False)
+        self._eplb_ep_rank = 0
+        self._eplb_to_physical_map = None
+        self._eplb_logical_count = None
         self._mega_gate_fn = None
         if (
             self._fuse_padding
@@ -190,21 +193,39 @@ class PpuGate(Gate):
             except ImportError:
                 pass
 
+    def bind_eplb(self, *, ep_rank: int, to_physical_map: torch.Tensor, logical_count: torch.Tensor):
+        self._eplb_ep_rank = int(ep_rank)
+        self._eplb_to_physical_map = to_physical_map
+        self._eplb_logical_count = logical_count
+
+    def _map_eplb_indices_eager(self, indices: torch.Tensor) -> torch.Tensor:
+        if self._eplb_to_physical_map is None or indices.numel() == 0:
+            return indices
+        valid = indices >= 0
+        safe_idx = torch.where(valid, indices, torch.zeros_like(indices))
+        cnt = self._eplb_logical_count[safe_idx].to(torch.int64).clamp_min(1)
+        rows = torch.arange(indices.shape[0], device=indices.device, dtype=torch.int64).unsqueeze(1)
+        tok_hash = (int(self._eplb_ep_rank) + rows * 23333) & 0x7FFFFFFF
+        dup_idx = tok_hash % cnt
+        phy = self._eplb_to_physical_map[safe_idx, dup_idx].to(indices.dtype)
+        return torch.where(valid, phy, indices)
+
     def forward(self, x, input_ids=None, *, include_route_scale=True):
         result = self._fused_forward(x, input_ids, include_route_scale, None)
         if result is not None:
             return result
-        return super().forward(x, input_ids, include_route_scale=include_route_scale)
+        weights, indices = super().forward(x, input_ids, include_route_scale=include_route_scale)
+        return weights, self._map_eplb_indices_eager(indices)
 
-    def forward_with_mask(self, x, input_ids, active_token_mask):
+    def forward_with_mask(self, x, input_ids, active_token_mask, *, out=None):
         """Return the mask still required by the expert dispatch implementation."""
-        result = self._fused_forward(x, input_ids, True, active_token_mask)
+        result = self._fused_forward(x, input_ids, True, active_token_mask, out=out)
         if result is not None:
             return *result, None
         weights, indices = super().forward(x, input_ids)
-        return weights, indices, active_token_mask
+        return weights, self._map_eplb_indices_eager(indices), active_token_mask
 
-    def _fused_forward(self, x, input_ids, include_route_scale, active_token_mask):
+    def _fused_forward(self, x, input_ids, include_route_scale, active_token_mask, *, out=None):
         if (
             self._fuse_padding
             and not (self.hash and self.fuse_hash_gate)
@@ -254,6 +275,28 @@ class PpuGate(Gate):
                         else active_token_mask.contiguous()
                     )
                 )
+                out_arg = None
+                if out is not None:
+                    out_i, out_w = out
+                    if (
+                        out_i.shape == (x_contig.shape[0], self.topk)
+                        and out_w.shape == (x_contig.shape[0], self.topk)
+                        and out_i.dtype == torch.int64
+                        and out_w.dtype == torch.float32
+                        and out_i.device == x_contig.device
+                        and out_w.device == x_contig.device
+                        and out_i.is_contiguous()
+                        and out_w.is_contiguous()
+                    ):
+                        out_arg = (out_i, out_w)
+                mega_kwargs = {
+                    "mask": mask_arg,
+                    "bias": bias_f32,
+                    "out": out_arg,
+                }
+                if self._eplb_to_physical_map is not None:
+                    mega_kwargs["to_physical_map"] = self._eplb_to_physical_map
+                    mega_kwargs["logical_count"] = self._eplb_logical_count
                 topk_idx, topk_weights = self._mega_gate_fn(
                     x_contig,
                     w_bf16,
@@ -261,10 +304,9 @@ class PpuGate(Gate):
                     False,
                     0,
                     scale,
-                    0,
+                    self._eplb_ep_rank,
                     "sqrtsoftplus",
-                    mask=mask_arg,
-                    bias=bias_f32,
+                    **mega_kwargs,
                 )
                 return topk_weights, topk_idx
 
@@ -282,13 +324,18 @@ class PpuGate(Gate):
                         self.tid2eid,
                         scale,
                         active_token_mask=active_token_mask,
+                        out=out,
+                        to_physical_map=self._eplb_to_physical_map,
+                        logical_count=self._eplb_logical_count,
+                        ep_rank=self._eplb_ep_rank,
                     )
                 return None
-            return gate_with_padding(
+            weights, indices = gate_with_padding(
                 scores.contiguous(),
                 self.bias.contiguous(),
                 self.topk,
                 scale,
                 active_token_mask=active_token_mask,
             )
+            return weights, self._map_eplb_indices_eager(indices)
         return None

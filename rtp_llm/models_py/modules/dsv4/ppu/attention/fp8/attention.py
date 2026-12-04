@@ -882,11 +882,13 @@ class AttentionFP8(_BaseAttentionFP8):
     def _forward_decode_compressed(
         self,
         q: torch.Tensor,  # [B, 1, H, D]
-        cmp_local_raw: torch.Tensor,  # [B, 1, K_cmp] int32 pool-local idx
+        cmp_local_raw: torch.Tensor,  # [B, 1, K_cmp] int32 pool-local (or pre-translated global) idx
         bsz: int,
         q_len: int,
         attn_metadata: "DSv4DecodeAttnMetadataFP8",  # type: ignore[name-defined]
         cmp_attn_type: str,
+        *,
+        cmp_already_global: bool = False,
     ) -> torch.Tensor:
         """Shared CSA/HCA epilogue: translate pool-local → global slots
         for both SWA and compressed pools, then one dual-pool FlashMLA
@@ -937,7 +939,9 @@ class AttentionFP8(_BaseAttentionFP8):
         # identical across HCA layers); CSA layers must translate per-
         # layer because ``topk_buffer_compressed`` is populated by the
         # per-layer indexer.
-        if self.indexer is None and attn_metadata.hca_cmp_global_slots is not None:
+        if cmp_already_global:
+            cmp_global = cmp_local_raw.reshape(T, K_cmp)
+        elif self.indexer is None and attn_metadata.hca_cmp_global_slots is not None:
             cmp_global = attn_metadata.hca_cmp_global_slots[:T]
         else:
             cmp_tokens_per_block = int(

@@ -33,6 +33,21 @@ void fused_softmax_top_p_sampling(torch::Tensor                scaled_logits,
                                   std::optional<torch::Tensor> maybe_success_out,
                                   int64_t                      cuda_stream = 0);
 
+// Fused full-vocab softmax + top-p renormalization + deterministic Philox CDF sampling.
+void fused_full_vocab_softmax_top_p_renorm_sample(torch::Tensor                logits,
+                                                  torch::Tensor                q_out,
+                                                  torch::Tensor                token_out,
+                                                  std::optional<torch::Tensor> maybe_top_p_arr,
+                                                  double                       top_p_val,
+                                                  std::optional<torch::Tensor> maybe_logit_scale,
+                                                  double                       logit_scale_val,
+                                                  std::optional<torch::Tensor> maybe_seed_arr,
+                                                  uint64_t                     seed_val,
+                                                  std::optional<torch::Tensor> maybe_offset_arr,
+                                                  uint64_t                     offset_val,
+                                                  std::optional<torch::Tensor> maybe_success_out,
+                                                  int64_t                      cuda_stream = 0);
+
 void sampling_from_probs(torch::Tensor                probs,
                          torch::Tensor                output,
                          torch::Tensor                valid,

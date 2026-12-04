@@ -20,7 +20,9 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/speculative_sampling/sampling_host.h"
 #include <cstddef>
 #include <random>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #endif
 
 using namespace std;
@@ -341,6 +343,15 @@ void processLogits(const GreedyParams& params,
 
 }  // anonymous namespace
 
+static bool ppuFusedFullVocabSamplingEnabled() {
+    const char* env = std::getenv("DSV4_PPU_FUSED_FULL_VOCAB_SAMPLING");
+#if defined(USE_PPU) && USE_PPU
+    return !(env != nullptr && std::string(env) == "0");
+#else
+    return env != nullptr && std::string(env) == "1";
+#endif
+}
+
 static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
                                            const torch::Tensor& samples_t,
                                            bool                 temperature_folded,
@@ -360,6 +371,44 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
     if (skip_all_probs_point_mass) {
         samples_t.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false), true);
         return {torch::Tensor(), /*all_probs_point_mass=*/true};
+    }
+
+    const float* top_p_ptr_early = params.top_p.data_ptr<float>();
+    const bool   all_valid_top_p =
+        batch_size > 0
+        && std::all_of(top_p_ptr_early, top_p_ptr_early + batch_size, [](float p) { return p > 0.0f && p <= 1.0f; });
+    const bool fuse_full_vocab_sampling =
+        ppuFusedFullVocabSamplingEnabled() && force_topk == 0 && all_top_k_no_limit && !all_top_k_one
+        && all_valid_top_p && params.skip_logits_probs_restore && !params.return_original_all_probs
+        && !params.cum_log_probs.has_value() && !params.all_probs_point_mass && params.logits.is_cuda()
+        && params.logits.is_contiguous() && params.logits.scalar_type() == torch::kFloat32
+        && params.output_all_probs.has_value() && params.output_all_probs->is_cuda()
+        && params.output_all_probs->is_contiguous() && params.output_all_probs->scalar_type() == torch::kFloat32
+        && params.output_all_probs->sizes() == params.logits.sizes() && params.logits.size(1) > 0;
+    if (fuse_full_vocab_sampling) {
+        auto success =
+            torch::empty({(int64_t)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+        constexpr int max_sampling_rounds = 32;
+        auto          seed_offset =
+            makeSamplingSeedOffsetTensors(params.generator, batch_size, max_sampling_rounds, params.sampling_buffers);
+        const float first_top_p = top_p_ptr_early[0];
+        const bool  uniform_top_p =
+            std::all_of(top_p_ptr_early, top_p_ptr_early + batch_size, [&](float p) { return p == first_top_p; });
+        rtp_llm::fused_full_vocab_softmax_top_p_renorm_sample(
+            params.logits,
+            params.output_all_probs.value(),
+            samples_t,
+            uniform_top_p ? std::nullopt : std::optional<torch::Tensor>(params.top_p),
+            uniform_top_p ? static_cast<double>(first_top_p) : 1.0,
+            std::nullopt,
+            /*logit_scale_val=*/1.0,
+            seed_offset.first,
+            0,
+            seed_offset.second,
+            0,
+            success,
+            (int64_t)cur_stream);
+        return {success, /*all_probs_point_mass=*/false};
     }
 
     const bool scale_temperature = temperature_folded && has_temperature;

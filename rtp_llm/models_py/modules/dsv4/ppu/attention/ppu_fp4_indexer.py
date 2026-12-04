@@ -27,6 +27,7 @@ from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import (
     paged_score_schedule,
     quantize_q,
     topk_bf16,
+    topk_bf16_translate,
     topk_decode,
 )
 from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
@@ -252,6 +253,18 @@ class PpuFP4Indexer(IndexerFP8):
             layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
         )
         self.weight_scale = self.softmax_scale * self.n_heads**-0.5
+        if self._score_precompiled:
+            from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import (
+                _get_fused_q_bf16w_runtime,
+                _get_fused_topk_translate_runtime,
+            )
+
+            try:
+                _get_fused_q_bf16w_runtime(torch.int32, int(self.n_heads))
+                _get_fused_q_bf16w_runtime(torch.int64, int(self.n_heads))
+                _get_fused_topk_translate_runtime(True)
+            except Exception:
+                pass
 
     def _project_weights(self, x_2d: torch.Tensor) -> torch.Tensor:
         if (
@@ -466,6 +479,9 @@ class PpuFP4Indexer(IndexerFP8):
         decode_streams=None,
         prefetched_weights=None,
         step_cache=None,
+        qr_quantized=None,
+        translate_info=None,
+        translate_status=None,
     ):
         if x.ndim != 3 or x.shape[1] not in (1, 2, 3, 4, 5, 6):
             raise ValueError("FP4 Indexer requires Decode or a 1..6 row verify block")
@@ -498,6 +514,9 @@ class PpuFP4Indexer(IndexerFP8):
                 compressor_meta,
                 prefetched_weights=prefetched_weights,
                 step_cache=step_cache,
+                qr_quantized=qr_quantized,
+                translate_info=translate_info,
+                translate_status=translate_status,
             )
         if prefetched_weights is not None:
             raise ValueError("Prefetched Indexer work requires batched verify queries")
@@ -657,19 +676,42 @@ class PpuFP4Indexer(IndexerFP8):
         meta,
         prefetched_weights=None,
         step_cache=None,
+        qr_quantized=None,
+        translate_info=None,
+        translate_status=None,
     ):
         """Batch stateless work; retain chronological C4 state transitions."""
         batch, width = x.shape[:2]
         tokens = batch * width
-        x, qr = x.contiguous(), qr.contiguous()
+        x = x.contiguous()
         self._check_decode_queries(x, meta)
         if not out_topk_buffer.is_contiguous():
             raise ValueError("Batched Indexer requires contiguous output")
         self.compressor.freqs_cis = self.freqs_cis
         self._propagate_pool_to_nested()
         try:
-            q = self._compute_indexer_q(qr, None, apply_rope=False)
-            q = q.reshape(tokens, self.n_heads, 128).contiguous()
+            q = None
+            if (
+                qr_quantized is not None
+                and os.environ.get("DSV4_PPU_INDEXER_REUSE_Q_QUANT", "1").strip().lower()
+                not in ("0", "false", "off")
+            ):
+                from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import (
+                    PpuFp8Linear,
+                )
+
+                if (
+                    type(self.wq_b) is PpuFp8Linear
+                    and self.wq_b.quantization == "v2_column"
+                    and qr_quantized[0].shape == (tokens, self.q_lora_rank)
+                ):
+                    q = self.wq_b.forward_quantized(*qr_quantized).view(
+                        tokens, self.n_heads, 128
+                    )
+            if q is None:
+                qr = qr.contiguous()
+                q = self._compute_indexer_q(qr, None, apply_rope=False)
+                q = q.reshape(tokens, self.n_heads, 128).contiguous()
             weights = prefetched_weights
             if weights is None:
                 weights = self._project_weights(x.reshape(tokens, -1))
@@ -679,6 +721,11 @@ class PpuFP4Indexer(IndexerFP8):
                 self.weight_scale,
                 torch.view_as_real(self.freqs_cis).flatten(-2),
                 meta.positions,
+                weights_dtype=(
+                    torch.bfloat16
+                    if getattr(self, "_score_precompiled", False)
+                    else torch.float32
+                ),
             )
             if prefetched_weights is None:
                 self._update_decode_queries_compressor(x, start_pos, meta)
@@ -698,12 +745,29 @@ class PpuFP4Indexer(IndexerFP8):
                 return_bf16=_DECODE_INDEXER_BF16_TOPK,
             )
             if logits.dtype == torch.bfloat16:
-                topk_bf16(
-                    logits.reshape(tokens, score_width),
-                    starts_zeros,
-                    lengths.reshape(tokens),
-                    out_topk_buffer.reshape(tokens, self.index_topk),
-                )
+                translated = False
+                if translate_info is not None:
+                    req_id, cmp_bt, epb, tpb = translate_info
+                    translated = topk_bf16_translate(
+                        logits.reshape(tokens, score_width),
+                        starts_zeros,
+                        lengths.reshape(tokens),
+                        out_topk_buffer.reshape(tokens, self.index_topk),
+                        req_id,
+                        cmp_bt,
+                        epb,
+                        tpb,
+                    )
+                if translated:
+                    if translate_status is not None:
+                        translate_status[0] = True
+                else:
+                    topk_bf16(
+                        logits.reshape(tokens, score_width),
+                        starts_zeros,
+                        lengths.reshape(tokens),
+                        out_topk_buffer.reshape(tokens, self.index_topk),
+                    )
             else:
                 topk_decode(
                     logits.reshape(tokens, score_width),
@@ -807,6 +871,8 @@ class PpuFP4Indexer(IndexerFP8):
 
 
 class PpuFP4Attention(AttentionFP8):
+    _decode_supports_q_quantized_indexer = True
+    _decode_supports_fused_topk_translate = True
     def _wo_a_from_bf16(self, o, freqs_cis, B, S):
         if self.wo_a is None:
             raise RuntimeError("PPU grouped output projection was not bound")
@@ -938,6 +1004,8 @@ class PpuFP4Attention(AttentionFP8):
         *,
         q_producer_stream=None,
         prefetched=None,
+        q_quantized=None,
+        translate_status=None,
     ):
         if q_producer_stream is None:
             if not self._batches_indexer_queries(q_len):
@@ -952,6 +1020,22 @@ class PpuFP4Attention(AttentionFP8):
             # Score lengths, the request-expanded table and the score plan
             # are identical for every CSA layer of a step.
             step_cache = attn_metadata.__dict__.setdefault("_ppu_indexer_step_cache", {})
+            translate_info = None
+            if translate_status is not None and self.compress_ratio == 4:
+                from rtp_llm.models_py.modules.dsv4.kv_cache_utils import CSA_KV
+
+                cmp_bt = attn_metadata.pool_block_tables.get(CSA_KV)
+                req_id = getattr(attn_metadata, "req_id_per_token", None)
+                if cmp_bt is not None and cmp_bt.numel() > 0 and req_id is not None:
+                    cmp_tpb = int(
+                        attn_metadata.paged_pool_tokens_per_block[CSA_KV]
+                    ) // int(self.compress_ratio)
+                    translate_info = (
+                        req_id[: bsz * q_len],
+                        cmp_bt[:bsz],
+                        self._pool_entries_per_block(CSA_KV),
+                        cmp_tpb,
+                    )
             return self.indexer.forward_decode_vectorized(
                 x,
                 qr,
@@ -961,6 +1045,9 @@ class PpuFP4Attention(AttentionFP8):
                 compressor_meta=meta,
                 prefetched_weights=weights,
                 step_cache=step_cache,
+                qr_quantized=q_quantized,
+                translate_info=translate_info,
+                translate_status=translate_status,
             )
         if prefetched is not None:
             raise ValueError("Prefetched Indexer work requires batched verify queries")

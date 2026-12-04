@@ -16,6 +16,7 @@ from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_deepep_fp4 import (
     PpuDeepEPFP4Strategy,
     take_raw_routed_mxfp4_weights,
 )
+from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_eplb import PpuGCMoEEplbController
 
 
 @triton.jit
@@ -118,6 +119,7 @@ class PpuGCMoEResources:
     def __init__(self):
         self._key = None
         self.buffer = None
+        self.eplb = PpuGCMoEEplbController()
 
     def bind(self, cfg, wrapper, module):
         import torch.distributed as dist
@@ -139,9 +141,10 @@ class PpuGCMoEResources:
                     f"DSV4_PPU_GC_MOE_MAX_TOKENS={capacity} must be >= engine "
                     f"ll_num_max_token_per_rank={engine_capacity} to avoid partial-rank EP8 failure"
                 )
+        num_phy_experts = self.eplb.num_physical_experts(cfg)
         key = (
             id(group),
-            cfg.n_routed_experts,
+            num_phy_experts,
             capacity,
             cfg.n_activated_experts,
             cfg.dim,
@@ -157,7 +160,7 @@ class PpuGCMoEResources:
             try:
                 self.buffer = module.get_symm_buffer_for_gc_moe_ppu(
                     group,
-                    cfg.n_routed_experts,
+                    num_phy_experts,
                     capacity,
                     cfg.n_activated_experts,
                     cfg.dim,
@@ -203,9 +206,13 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         self._gc_moe = gc_moe
         self._resources = resources
         self._sym = None
+        self._eplb_state = None
         self._m_tiles = int(os.environ.get("DSV4_PPU_GC_MOE_M_TILES", "2"))
         if self._m_tiles not in (0, 1, 2, 3):
             raise ValueError("GC MoE m_tiles must be 0, 1, 2, or 3")
+
+    def bind_eplb(self, layer_state):
+        self._eplb_state = layer_state
 
     def setup_weights(self, layer_weights):
         w13, s13, w2, s2 = take_raw_routed_mxfp4_weights(self.cfg, layer_weights)
@@ -214,6 +221,19 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
             (w2, s2.view(torch.uint8)),
             routed_precision="fp8_fp4",
         )
+        eplb = getattr(self._resources, "eplb", None)
+        if pw13.is_cuda and eplb is not None and eplb.enabled_for(self.cfg):
+            slots = eplb.slots_per_rank(self.cfg)
+            if slots > pw13.shape[0]:
+                w13_buf = torch.zeros(
+                    (slots, *pw13.shape[1:]), dtype=pw13.dtype, device=pw13.device
+                )
+                w2_buf = torch.zeros(
+                    (slots, *pw2.shape[1:]), dtype=pw2.dtype, device=pw2.device
+                )
+                w13_buf[: pw13.shape[0]].copy_(pw13)
+                w2_buf[: pw2.shape[0]].copy_(pw2)
+                pw13, pw2 = w13_buf, w2_buf
         self.register_buffer("_w13", pw13, persistent=False)
         self.register_buffer("_w2", pw2, persistent=False)
         self._inv13 = float(inv13)
@@ -222,7 +242,33 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
     def require_staged_shared(self):
         raise RuntimeError("GC MoE W4A8 does not support staged shared execution")
 
-    def forward(self, x, weights, indices, *, active_token_mask=None):
+    def ensure_workspace(self):
+        if self._sym is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            wrapper = self._wrapper if self._wrapper is not None else self._bind_wrapper()
+            self._sym = self._resources.bind(self.cfg, wrapper, self._gc_moe)
+            if not PpuGCMoEW4A8Strategy._LOGGED_INIT:
+                PpuGCMoEW4A8Strategy._LOGGED_INIT = True
+                if int(os.environ.get("WORLD_RANK", os.environ.get("LOCAL_RANK", "0"))) == 0:
+                    logging.info(
+                        "[ppu-gc-moe-w4a8] initialized cap=%d topk=%d m_tiles=%d (rank-uniform bound)",
+                        self._sym.num_max_tokens_per_rank,
+                        self._sym.num_topk,
+                        self._m_tiles,
+                    )
+        return self._sym
+
+    def forward(
+        self,
+        x,
+        weights,
+        indices,
+        *,
+        active_token_mask=None,
+        prepacked_x=False,
+        prepacked_routes=False,
+    ):
         rows = x.shape[0]
         if self._sym is None:
             wrapper = self._wrapper if self._wrapper is not None else self._bind_wrapper()
@@ -239,6 +285,7 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
         # Never early-return on rows == 0: symmetric-memory EP8 collectives require
         # every rank to enter ppu_fp8_fp4_gc_moe. Stage a single inactive dummy row
         # with topk_ids = -1 and slice y[:0] on return.
+        self._sym._m_tiles = self._m_tiles
         if rows == 0:
             x_in = torch.zeros((1, self.cfg.dim), dtype=x.dtype, device=x.device)
             indices_in = torch.full(
@@ -247,26 +294,24 @@ class PpuGCMoEW4A8Strategy(PpuDeepEPFP4Strategy):
             weights_in = torch.zeros(
                 (1, self._sym.num_topk), dtype=weights.dtype, device=weights.device
             )
-            mask_in = None
+            pack_ppu_gc_moe_w4a8_inputs(
+                x_in, indices_in, weights_in, self._sym, active_token_mask=None
+            )
             out_rows = 1
         else:
-            x_in = x
-            indices_in = indices
-            weights_in = weights
-            mask_in = active_token_mask
+            if not (prepacked_x and prepacked_routes and active_token_mask is None):
+                pack_ppu_gc_moe_w4a8_inputs(
+                    x, indices, weights, self._sym, active_token_mask=active_token_mask
+                )
             out_rows = rows
-        # All EP ranks must use a common token bound and compatible schedule
-        # even when DP ranks execute different CUDA Graph batch buckets.
-        self._sym._m_tiles = self._m_tiles
-        pack_ppu_gc_moe_w4a8_inputs(
-            x_in, indices_in, weights_in, self._sym, active_token_mask=mask_in
-        )
         y = torch.empty((out_rows, self.cfg.dim), dtype=torch.bfloat16, device=x.device)
+        stats = self._eplb_state.stats if self._eplb_state is not None else None
         self._gc_moe.ppu_fp8_fp4_gc_moe(
             y,
             (self._w13, self._inv13),
             (self._w2, self._inv2),
             self._sym,
+            cumulative_local_expert_recv_stats=stats,
             activation_clamp=self.cfg.swiglu_limit if self.cfg.swiglu_limit > 0 else None,
             num_tokens_bound=self._sym.num_max_tokens_per_rank,
         )

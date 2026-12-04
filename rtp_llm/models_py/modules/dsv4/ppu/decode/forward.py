@@ -201,6 +201,17 @@ def forward_layers(
             v4._write_mtp_hidden_buffer(
                 _pre_hc_flat, is_cuda_graph=attn_metadata.is_cuda_graph
             )
+    head_hc = getattr(v4, "head_hc", None)
+    head_norm = getattr(head_hc, "head_norm", None)
+    norm_mod = getattr(v4, "norm", None)
+    if (
+        callable(head_norm)
+        and norm_mod is not None
+        and getattr(v4, "tp_size", 1) == 1
+    ):
+        fused_h = head_norm(h, norm_mod)
+        if fused_h is not None:
+            return fused_h
     h = v4._hc_head_reduce(h)
     # Framework RMSNorm wants 2D — collapse [B, q_len, dim] then view back.
     bsz, q_len, dim_ = h.shape

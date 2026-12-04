@@ -1,3 +1,4 @@
+import os
 """PPU EP MoE composition with instance-owned shared-expert scheduling.
 
 The engine owns DeepEP communication. This module binds the selected PPU
@@ -144,6 +145,11 @@ class PpuEPMoE(nn.Module):
         self._strategy = strategy_type(cfg, **(strategy_kwargs or {}))
         self._strategy.setup_weights(layer_weights)
         self.strategy_name = self._strategy.name
+        if self.strategy_name == "ppu_gc_moe_w4a8":
+            gc_res = getattr(self._strategy, "_resources", None)
+            eplb = getattr(gc_res, "eplb", None)
+            if eplb is not None and eplb.enabled_for(cfg):
+                eplb.register_layer(cfg, self._strategy, self.gate)
         shared_weights = {
             "w13_w": layer_weights[W.v4_shared_w13_w],
             "w13_s": layer_weights[W.v4_shared_w13_s],
@@ -173,9 +179,19 @@ class PpuEPMoE(nn.Module):
         self._shared_executor.prepare(self.shared_experts)
         if getattr(self._shared_executor, "staged", False):
             self._strategy.require_staged_shared()
+        # For GC MoE W4A8 (300-450us routed >> 35us shared), launch shared_experts
+        # AFTER bf16_mega_gate so cooperative mega_gate runs 100% uncontended on 39 CUs
+        # while shared_experts still hides completely inside GC MoE dispatch+GEMM.
+        if (
+            getattr(self, "strategy_name", None) == "ppu_gc_moe_w4a8"
+            and not getattr(self._shared_executor, "staged", False)
+            and os.environ.get("DSV4_PPU_GC_MOE_LATE_SHARED", "1") != "0"
+            and hasattr(self._shared_executor, "start_before_routing")
+        ):
+            self._shared_executor.start_before_routing = False
 
     def _route_and_start_shared(
-        self, x, input_ids, active_token_mask=None, input_quantized=None
+        self, x, input_ids, active_token_mask=None, input_quantized=None, route_out=None
     ):
         shared_kwargs = (
             {} if input_quantized is None else {"input_quantized": input_quantized}
@@ -186,7 +202,10 @@ class PpuEPMoE(nn.Module):
         try:
             masked_gate = getattr(self.gate, "forward_with_mask", None)
             if callable(masked_gate):
-                routing = masked_gate(x, input_ids, active_token_mask)
+                if route_out is not None:
+                    routing = masked_gate(x, input_ids, active_token_mask, out=route_out)
+                else:
+                    routing = masked_gate(x, input_ids, active_token_mask)
             else:
                 weights, indices = self.gate(x, input_ids)
                 routing = weights, indices, active_token_mask
@@ -209,12 +228,28 @@ class PpuEPMoE(nn.Module):
         observer=None,
         active_token_mask=None,
         input_quantized=None,
+        prepacked_sym=None,
+        prepacked_x=False,
     ):
+        rows = x.size(0)
+        route_out = None
+        if (
+            observer is None
+            and getattr(self, "strategy_name", None) == "ppu_gc_moe_w4a8"
+            and prepacked_sym is not None
+            and prepacked_x
+            and 0 < rows <= prepacked_sym.num_max_tokens_per_rank
+        ):
+            route_out = (
+                prepacked_sym.topk_idx[:rows],
+                prepacked_sym.topk_weights[:rows],
+            )
         weights, indices, remaining_mask = self._route_and_start_shared(
             x,
             input_ids,
             active_token_mask if observer is None else None,
             input_quantized,
+            route_out=route_out,
         )
         if observer is not None:
             remaining_mask = active_token_mask
@@ -226,6 +261,14 @@ class PpuEPMoE(nn.Module):
             schedule = {}
             if getattr(self._shared_executor, "staged", False):
                 schedule["after_gemm1"] = self._shared_executor.after_routed_gemm1
+            if route_out is not None:
+                prepacked_routes = (
+                    remaining_mask is None
+                    and indices.data_ptr() == prepacked_sym.topk_idx.data_ptr()
+                    and weights.data_ptr() == prepacked_sym.topk_weights.data_ptr()
+                )
+                schedule["prepacked_x"] = prepacked_x
+                schedule["prepacked_routes"] = prepacked_routes
             if remaining_mask is None:
                 routed = self._strategy(x, weights, indices, **schedule)
             else:
@@ -263,6 +306,8 @@ class PpuEPMoE(nn.Module):
         *,
         active_token_mask=None,
         input_quantized=None,
+        prepacked_sym=None,
+        prepacked_x=False,
     ):
         """Return None before execution when the ordinary FFN/HC path is needed."""
         can_fuse = getattr(hc, "can_fuse_moe_sum", None)
@@ -295,6 +340,8 @@ class PpuEPMoE(nn.Module):
                 ids,
                 active_token_mask=active_token_mask,
                 input_quantized=input_quantized,
+                prepacked_sym=prepacked_sym,
+                prepacked_x=prepacked_x,
             )
         # finish() above joins the shared stream before either buffer is read.
         return hc.post_moe_sum(
@@ -326,7 +373,28 @@ class PpuEPMoE(nn.Module):
             or (self._observer_factory and self._observer_factory(None) is not None)
         ):
             return None
-        x, post, comb, quantized = hc.pre_norm_quantized(residual, norm)
+        rows = residual.numel() // (4 * self.dim)
+        prepacked_sym = None
+        prepacked_x = False
+        if (
+            getattr(self, "strategy_name", None) == "ppu_gc_moe_w4a8"
+            and rows > 0
+            and os.environ.get("DSV4_PPU_GC_MOE_FUSE_PACK", "1") != "0"
+            and callable(getattr(self._strategy, "ensure_workspace", None))
+        ):
+            sym = self._strategy.ensure_workspace()
+            if sym is not None and rows <= sym.num_max_tokens_per_rank:
+                prepacked_sym = sym
+        if prepacked_sym is not None:
+            x, post, comb, quantized, prepacked_x = hc.pre_norm_quantized(
+                residual,
+                norm,
+                row_qout=prepacked_sym.x[:rows],
+                row_qscale=prepacked_sym.x_sf[:rows],
+                return_row_packed=True,
+            )
+        else:
+            x, post, comb, quantized = hc.pre_norm_quantized(residual, norm)
         result = self.forward_with_hc(
             x,
             input_ids,
@@ -336,6 +404,8 @@ class PpuEPMoE(nn.Module):
             comb,
             active_token_mask=active_token_mask,
             input_quantized=quantized,
+            prepacked_sym=prepacked_sym,
+            prepacked_x=prepacked_x,
         )
         if result is None:
             # The inputs have been prepared, but no expert work has run yet.

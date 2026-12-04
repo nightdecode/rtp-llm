@@ -1,6 +1,8 @@
 """SGLang's FP4 Indexer kernels with RTP-owned launch and cache adapters."""
 
+import os
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 
@@ -70,13 +72,148 @@ def _module(kind, arch, parameter=0, canonical_topk=False):
     )
 
 
-def quantize_q(q, weights, weight_scale, freqs, positions):
-    """BF16 Q/projection -> packed E2M1, four UE8M0 bytes, FP32 weights."""
+_FUSED_INDEXER_CUH = ('"' + str(Path(__file__).with_name("ppu_fp4_indexer_fused.cuh")) + '"',)
+_FUSED_Q_BF16W_CACHE = {}
+_FUSED_TOPK_TRANSLATE_CACHE = {}
+
+_FUSED_Q_BF16W_TEMPLATE = """
+const uint32_t total_works = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads);
+const uint32_t raw_blocks = (total_works + 7u) >> 3;
+const uint32_t grid = (raw_blocks <= 39u) ? raw_blocks
+    : ((raw_blocks < 78u) ? 39u : ((raw_blocks < 156u) ? 78u : 156u));
+if (grid > 0u) {
+  ppu_fp4_indexer_fused::fused_q_indexer_rope_hadamard_fp4_quant_bf16w_kernel<{POS_T}, {FIXED_HEADS}><<<grid, 256, 0, stream>>>(
+      q_input, q_fp4, q_sf, weight, weights_out, weight_scale, freqs_cis, positions, batch_size, num_heads
+  );
+}
+"""
+
+_FUSED_TOPK_TRANSLATE_TEMPLATE = """
+if (rows > 0) {
+  ppu_fp4_indexer_fused::fused_topk512_bf16_universal_translate_kernel<{TRANSLATE}><<<rows, 512, 0, stream>>>(
+      scores, row_starts, row_ends, out_indices, req_ids, block_table,
+      score_stride, score_cols, bt_stride0, max_num_blocks, epb_shift, tpb_shift
+  );
+}
+"""
+
+
+def _pow2_shift(value: int) -> int:
+    if value <= 0 or (value & (value - 1)) != 0:
+        return -1
+    return value.bit_length() - 1
+
+
+def _get_fused_q_bf16w_runtime(pos_dtype: torch.dtype, num_heads: int):
+    fixed_heads = 64 if num_heads == 64 else 0
+    key = (pos_dtype, fixed_heads)
+    rt = _FUSED_Q_BF16W_CACHE.get(key)
+    if rt is not None:
+        return rt
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
+
+    pos_c_type = "int32_t" if pos_dtype == torch.int32 else "int64_t"
+    rt = compile_and_load(
+        name=f"rtp_dsv4_fp4_idx_q_bf16w_{pos_c_type}_h{fixed_heads}_v1",
+        keys={"POS_T": pos_c_type, "FIXED_HEADS": str(fixed_heads)},
+        includes=_FUSED_INDEXER_CUH,
+        arg_defs=(
+            ("q_input", torch.bfloat16),
+            ("q_fp4", torch.int8),
+            ("q_sf", torch.int32),
+            ("weight", torch.bfloat16),
+            ("weights_out", torch.bfloat16),
+            ("weight_scale", float),
+            ("freqs_cis", torch.float32),
+            ("positions", pos_dtype),
+            ("batch_size", int),
+            ("num_heads", int),
+            ("stream", torch.cuda.Stream),
+        ),
+        template=_FUSED_Q_BF16W_TEMPLATE,
+        compiler="hgcc",
+    )
+    _FUSED_Q_BF16W_CACHE[key] = rt
+    return rt
+
+
+def _get_fused_topk_translate_runtime(translate: bool = True):
+    key = bool(translate)
+    rt = _FUSED_TOPK_TRANSLATE_CACHE.get(key)
+    if rt is not None:
+        return rt
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_jit_compiler import compile_and_load
+
+    tr_str = "true" if key else "false"
+    rt = compile_and_load(
+        name=f"rtp_dsv4_fp4_idx_topk512_univ_tr{1 if key else 0}_v3",
+        keys={"TRANSLATE": tr_str},
+        includes=_FUSED_INDEXER_CUH,
+        arg_defs=(
+            ("scores", torch.bfloat16),
+            ("row_starts", torch.int32),
+            ("row_ends", torch.int32),
+            ("out_indices", torch.int32),
+            ("req_ids", torch.int32),
+            ("block_table", torch.int32),
+            ("rows", int),
+            ("score_stride", int),
+            ("score_cols", int),
+            ("bt_stride0", int),
+            ("max_num_blocks", int),
+            ("epb_shift", int),
+            ("tpb_shift", int),
+            ("stream", torch.cuda.Stream),
+        ),
+        template=_FUSED_TOPK_TRANSLATE_TEMPLATE,
+        compiler="hgcc",
+    )
+    _FUSED_TOPK_TRANSLATE_CACHE[key] = rt
+    return rt
+
+
+def quantize_q(q, weights, weight_scale, freqs, positions, *, weights_dtype=torch.float32):
+    """BF16 Q/projection -> packed E2M1, four UE8M0 bytes, FP32 or BF16 weights."""
     m, h, d = q.shape
     if d != 128 or q.dtype != torch.bfloat16 or not q.is_contiguous():
         raise ValueError("FP4 Indexer Q requires contiguous BF16 [M,H,128]")
     packed = torch.empty((m, h, 64), dtype=torch.int8, device=q.device)
     scales = torch.empty((m, h), dtype=torch.int32, device=q.device)
+    if (
+        weights_dtype == torch.bfloat16
+        and os.environ.get("DSV4_PPU_INDEXER_FUSED_BF16W", "1").strip().lower()
+        not in ("0", "false", "off")
+        and q.is_cuda
+        and weights.dtype == torch.bfloat16
+        and weights.is_contiguous()
+        and freqs.dtype == torch.float32
+        and freqs.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.is_contiguous()
+    ):
+        rt = _get_fused_q_bf16w_runtime(positions.dtype, int(h))
+        if rt is not None:
+            scaled_weights = torch.empty((m, h), dtype=torch.bfloat16, device=q.device)
+            if m > 0:
+                stream = torch.cuda.current_stream(q.device)
+                rt(
+                    q,
+                    packed,
+                    scales,
+                    weights,
+                    scaled_weights,
+                    float(weight_scale),
+                    freqs,
+                    positions,
+                    int(m),
+                    int(h),
+                    stream,
+                )
+            return packed, scales.unsqueeze(-1), scaled_weights
     scaled_weights = torch.empty((m, h, 1), dtype=torch.float32, device=q.device)
     _module("q", torch.cuda.get_device_capability(q.device)).forward(
         q, packed, scales, weights, scaled_weights, weight_scale, freqs, positions
@@ -307,6 +444,25 @@ def project_compress4_decode_queries_store(
     dtype_mask = sum(
         (t.dtype == torch.int64) << i for i, t in enumerate((*metadata, block_table))
     )
+    from rtp_llm.models_py.kernels.ppu.jit.ppu_c4_decode_fused import (
+        try_ppu_c4_decode_queries_store,
+    )
+
+    if try_ppu_c4_decode_queries_store(
+        state.view(-1, 4, 512),
+        projected,
+        ape,
+        weight,
+        float(eps),
+        freqs,
+        *metadata,
+        block_table,
+        state_entries,
+        state_tokens,
+        cache.view(-1, 4352),
+        dtype_mask,
+    ):
+        return True
     _module(
         "compress_decode_queries_store",
         torch.cuda.get_device_capability(x.device),
@@ -355,6 +511,7 @@ def norm_rope_store(
 
 
 _QUERY_INDICES_CACHE = {}
+_REQUEST_INDICES_CACHE = {}
 
 
 def _query_indices(tokens: int, device: torch.device) -> torch.Tensor:
@@ -368,20 +525,42 @@ def _query_indices(tokens: int, device: torch.device) -> torch.Tensor:
     return indices
 
 
+def _request_indices(batch: int, next_n: int, device: torch.device) -> torch.Tensor:
+    if (
+        next_n <= 1
+        or os.environ.get("DSV4_PPU_INDEXER_GROUP_REUSE", "0").strip().lower()
+        in ("0", "false", "off")
+    ):
+        return _query_indices(batch * next_n, device)
+    key = (batch, next_n, device)
+    cached = _REQUEST_INDICES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    indices = torch.arange(batch, dtype=torch.int32, device=device).repeat_interleave(
+        next_n
+    )
+    if not torch.cuda.is_current_stream_capturing():
+        _REQUEST_INDICES_CACHE[key] = indices
+    return indices
+
+
 def paged_score_schedule(lengths, page_size, heads):
     """DeepGEMM split plan for ``paged_score`` over int32 ``[batch, next_n]`` lengths.
 
     Precompiled PPU DeepGEMM 1.1.0+ requires ``next_n == 1`` with explicit
-    per-query request indices and logical ``head_dim=128`` MXFP4 metadata;
-    legacy 1.0.0 uses packed ``(next_n, heads, 64, 1)`` metadata.
+    request-grouped indices (consecutive equal request IDs activate
+    PPUGroupedPagedMqaLogitsFP4 kReuseRequest=true for 1x KV streaming) and
+    logical ``head_dim=128`` MXFP4 metadata; legacy 1.0.0 uses packed
+    ``(next_n, heads, 64, 1)`` metadata.
     """
     import deep_gemm
 
     if lengths.ndim != 2 or not 1 <= lengths.shape[1] <= 6:
         raise ValueError("FP4 paged Decode schedule requires int32 [B, 1..6] lengths")
     if getattr(deep_gemm, "_C", None) is not None:
+        batch, next_n = int(lengths.shape[0]), int(lengths.shape[1])
         lengths_flat = lengths.reshape(-1, 1).contiguous()
-        indices = _query_indices(int(lengths_flat.shape[0]), lengths.device)
+        indices = _request_indices(batch, next_n, lengths.device)
         return deep_gemm.get_paged_mqa_logits_metadata(
             lengths_flat,
             page_size,
@@ -448,8 +627,13 @@ def paged_score(
                 if next_n == 1
                 else block_table.repeat_interleave(next_n, dim=0).contiguous()
             )
-        w_bf16 = weights.reshape(tokens, heads).to(torch.bfloat16).contiguous()
-        indices = _query_indices(tokens, q.device)
+        w_2d = weights.reshape(tokens, heads)
+        w_bf16 = (
+            w_2d
+            if w_2d.dtype == torch.bfloat16 and w_2d.is_contiguous()
+            else w_2d.to(torch.bfloat16).contiguous()
+        )
+        indices = _request_indices(int(batch), int(next_n), q.device)
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
             (q_flat, qs_flat),
             cache.view(cache.shape[0], page_size, 1, 68),
@@ -503,6 +687,79 @@ def topk_decode(scores, lengths, out, *, canonical_in_kernel=False):
     return out if canonical_in_kernel else canonicalize_topk_indices(out)
 
 
+def topk_bf16_translate(
+    scores,
+    starts,
+    ends,
+    out,
+    req_ids,
+    block_table,
+    entries_per_block: int,
+    tokens_per_block: int,
+) -> bool:
+    """Fused BF16 Radix TopK-512 + block-table physical slot translation.
+
+    Returns True if executed in-place into ``out`` (global slot IDs), or False
+    when unsupported (caller falls back to ``topk_bf16`` + separate translator).
+    """
+    if (
+        os.environ.get("DSV4_PPU_FAST_TOPK_BF16_512", "1").strip().lower()
+        in ("0", "false", "off")
+        or os.environ.get("DSV4_PPU_INDEXER_FUSE_TOPK_TRANSLATE", "1").strip().lower()
+        in ("0", "false", "off")
+    ):
+        return False
+    if (
+        scores.dtype != torch.bfloat16
+        or scores.ndim != 2
+        or scores.stride(1) != 1
+        or out.dtype != torch.int32
+        or out.ndim != 2
+        or out.shape[1] != 512
+        or not out.is_contiguous()
+        or starts.dtype != torch.int32
+        or not starts.is_contiguous()
+        or ends.dtype != torch.int32
+        or not ends.is_contiguous()
+        or req_ids.dtype != torch.int32
+        or not req_ids.is_contiguous()
+        or block_table.dtype != torch.int32
+        or block_table.ndim != 2
+        or block_table.stride(1) != 1
+    ):
+        return False
+    rows, score_cols = int(scores.shape[0]), int(scores.shape[1])
+    if score_cols >= 2**31:
+        return False
+    epb_shift = _pow2_shift(int(entries_per_block))
+    tpb_shift = _pow2_shift(int(tokens_per_block))
+    if epb_shift < 0 or tpb_shift < 0:
+        return False
+    if not rows:
+        return True
+    rt = _get_fused_topk_translate_runtime(True)
+    if rt is None:
+        return False
+    stream = torch.cuda.current_stream(scores.device)
+    rt(
+        scores,
+        starts,
+        ends,
+        out,
+        req_ids,
+        block_table,
+        rows,
+        int(scores.stride(0)),
+        score_cols,
+        int(block_table.stride(0)),
+        int(block_table.shape[1]),
+        epb_shift,
+        tpb_shift,
+        stream,
+    )
+    return True
+
+
 def topk_bf16(scores, starts, ends, out):
     from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import (
         canonicalize_topk_indices,
@@ -516,14 +773,44 @@ def topk_bf16(scores, starts, ends, out):
 
     if (
         out.shape[1] == 512
-        and scores.shape[1] <= 32768
         and os.environ.get("DSV4_PPU_FAST_TOPK_BF16_512", "1").strip().lower()
         not in ("0", "false", "off")
     ):
-        _module(
-            "topk_bf16_512", torch.cuda.get_device_capability(scores.device), 512
-        ).forward(scores, starts, ends, out)
-        return out
+        if scores.shape[1] <= 32768:
+            _module(
+                "topk_bf16_512", torch.cuda.get_device_capability(scores.device), 512
+            ).forward(scores, starts, ends, out)
+            return out
+        if (
+            scores.shape[0] <= 512
+            and scores.stride(1) == 1
+            and out.is_contiguous()
+            and starts.dtype == torch.int32
+            and starts.is_contiguous()
+            and ends.dtype == torch.int32
+            and ends.is_contiguous()
+        ):
+            rt = _get_fused_topk_translate_runtime(False)
+            if rt is not None:
+                dummy = _identity_page(scores.device)
+                stream = torch.cuda.current_stream(scores.device)
+                rt(
+                    scores,
+                    starts,
+                    ends,
+                    out,
+                    dummy,
+                    dummy,
+                    int(scores.shape[0]),
+                    int(scores.stride(0)),
+                    int(scores.shape[1]),
+                    1,
+                    1,
+                    0,
+                    0,
+                    stream,
+                )
+                return out
     # A 1M prompt has 250K compressed candidates. The vendor two-pass
     # implementation is not safe for these widths; use checked selection.
     # The vendor launcher also selects its streaming kernel by row stride.

@@ -298,6 +298,9 @@ def hc_pre_norm_quantized(
     column_scales=True,
     scale_ue8m0=False,
     use_splitcta=None,
+    row_qout=None,
+    row_qscale=None,
+    return_row_packed=False,
 ):
     leading = residual.shape[:-2]
     rows = residual.numel() // 16384
@@ -337,7 +340,10 @@ def hc_pre_norm_quantized(
             norm_eps=norm_eps,
             column_scales=column_scales,
             scale_ue8m0=scale_ue8m0,
+            row_qout=row_qout,
+            row_qscale=row_qscale,
         )
+    row_packed = bool(dispatched and row_qout is not None and row_qscale is not None)
     if not dispatched:
         _mhc_pre_norm_quant(
             4096,
@@ -366,9 +372,12 @@ def hc_pre_norm_quantized(
             payload,
             scales,
         )
-    return (
+    base_out = (
         y.view(*leading, 4096),
         post.view(*leading, 4, 1),
         comb.view(*leading, 4, 4),
         (payload, scales.t() if column_scales else scales),
     )
+    if return_row_packed:
+        return (*base_out, row_packed)
+    return base_out
